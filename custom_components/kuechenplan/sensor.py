@@ -74,10 +74,11 @@ class FreshShoppingSensor(KuechenplanEntity, SensorEntity):
         super().__init__(entry, "frischekauf_offen", "Frischekauf offen")
 
     def _items(self) -> list[dict[str, Any]]:
+        # A row due now can still have a part waiting for the fresh trip.
         return [
             item
             for item in self.store.shopping
-            if item["buy_on"] and not item["done"]
+            if not item["done"] and (item["buy_on"] or item["later"])
         ]
 
     @property
@@ -90,7 +91,10 @@ class FreshShoppingSensor(KuechenplanEntity, SensorEntity):
         """Return the items and the next trip."""
         items = self._items()
         return {
-            "next_trip": min((item["buy_on"] for item in items), default=None),
+            "next_trip": min(
+                (item["buy_on"] or item["later"][0]["buy_on"] for item in items),
+                default=None,
+            ),
             "items": [item["name"] for item in items],
         }
 

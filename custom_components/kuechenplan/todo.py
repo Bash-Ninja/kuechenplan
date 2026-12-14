@@ -14,7 +14,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .entity import KuechenplanEntity
-from .store import format_amount
 
 
 async def async_setup_entry(
@@ -31,12 +30,16 @@ async def async_setup_entry(
 
 def _todo_item(item: dict[str, Any]) -> TodoItem:
     """Return a shopping item as a to-do item."""
-    amount = format_amount(item["amount"], item["unit"])
+    amount = item["amount_text"]
     details = [
         part
         for part in (
             item["section"],
             ", ".join(item["for"]),
+            *(
+                f"{later['amount']} erst am {date.fromisoformat(later['buy_on']):%d.%m.}"
+                for later in item["later"]
+            ),
             item["offer"],
             "Vielleicht noch zu Hause" if item["maybe_home"] else None,
         )
@@ -87,9 +90,14 @@ class ShoppingList(KuechenplanEntity, TodoListEntity):
     async def async_update_todo_item(self, item: TodoItem) -> None:
         """Tick an item, and rename it if it did not come from the plan."""
         assert item.uid
+        current = next(
+            (entry for entry in self.store.shopping if entry["id"] == item.uid), None
+        )
+        # The summary carries the amount, only a changed one is a new name.
+        renamed = current is None or item.summary != _todo_item(current).summary
         self.store.async_update_manual_item(
             item.uid,
-            item.summary,
+            item.summary if renamed else None,
             item.due.isoformat() if isinstance(item.due, date) else None,
         )
         self.store.async_set_shopping_done(

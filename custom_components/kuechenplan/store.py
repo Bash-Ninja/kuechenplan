@@ -4,6 +4,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from hashlib import sha1
+from math import ceil
+import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -48,6 +50,35 @@ UNITS = {
     "stück": ("Stk.", 1),
     "stueck": ("Stk.", 1),
 }
+# Counted units are stored in the singular, so 1 Zehe and 2 Zehen add up.
+PLURALS = {
+    "Zehe": "Zehen",
+    "Dose": "Dosen",
+    "Packung": "Packungen",
+    "Prise": "Prisen",
+    "Scheibe": "Scheiben",
+    "Flasche": "Flaschen",
+    "Glas": "Gläser",
+    "Knolle": "Knollen",
+    "Stange": "Stangen",
+    "Tube": "Tuben",
+    "Kugel": "Kugeln",
+    "Tasse": "Tassen",
+    "Zweig": "Zweige",
+    "Blatt": "Blätter",
+    "Kopf": "Köpfe",
+    "Becher": "Becher",
+    "Beutel": "Beutel",
+    "Bund": "Bund",
+}
+for _singular, _plural in PLURALS.items():
+    UNITS[_singular.casefold()] = (_singular, 1)
+    UNITS[_plural.casefold()] = (_singular, 1)
+# Nobody buys half a can, the shopping list rounds these up.
+BOUGHT_WHOLE = {
+    "Stk.",
+    *(unit for unit in PLURALS if unit not in ("Prise", "Tasse")),
+}
 
 
 @dataclass(frozen=True)
@@ -63,6 +94,95 @@ class Settings:
 def name_key(name: str) -> str:
     """Return the form of a name used to compare it."""
     return " ".join(name.casefold().split())
+
+
+# Units no cook would use for these ingredients, and what to use instead.
+UNIT_RULES: tuple[tuple[tuple[str, ...], frozenset[str], str], ...] = (
+    (
+        (
+            "mehl", "zucker", "salz", "reis", "nudeln", "pasta", "spaghetti",
+            "tagliatelle", "penne", "rigatoni", "käse", "parmesan", "emmentaler",
+            "gouda", "cheddar", "mozzarella", "feta", "haferflocken", "grieß",
+            "speisestärke", "backpulver", "natron", "kakao", "paniermehl",
+            "semmelbrösel", "couscous", "bulgur", "linsen", "quinoa", "nüsse",
+            "mandeln", "butter", "pfeffer", "paprikapulver", "oregano", "zimt",
+            "kreuzkümmel", "currypulver",
+        ),
+        frozenset({"ml"}),
+        "g, EL or TL",
+    ),
+    (
+        (
+            "milch", "wasser", "brühe", "fond", "wein", "weißwein", "rotwein", "essig",
+            "weinessig", "saft", "sojasauce", "sahne", "kochsahne", "schlagsahne",
+            "öl", "olivenöl", "sonnenblumenöl",
+        ),
+        frozenset({"g"}),
+        "ml, EL or TL",
+    ),
+    (
+        (
+            "zucchini", "zwiebel", "paprika", "möhre", "karotte", "gurke",
+            "salatgurke", "aubergine", "zitrone", "limette", "apfel", "birne",
+            "avocado", "lauch", "porree", "fenchel", "kohlrabi", "banane", "orange",
+            "mango", "knoblauch",
+        ),
+        frozenset({"g", "ml"}),
+        "pieces like ½ or 1 (Stk.), Zehe for garlic",
+    ),
+    (("ei", "eier"), frozenset({"g", "ml"}), "Stk."),
+    (
+        (
+            "hähnchen", "hähnchenbrust", "hähnchenbrustfilet", "hackfleisch",
+            "rinderhack", "lachs", "lachsfilet", "steak", "rinderhüftsteak",
+            "schnitzel", "speck", "schinken", "garnelen",
+        ),
+        frozenset({"ml"}),
+        "g",
+    ),
+)
+
+
+def _names_the(word: str, rule: str) -> bool:
+    """Return if a word of a name is the ingredient of a rule.
+
+    Plurals count, and so do compounds, whose last part is what they are:
+    Weizenmehl is flour, Kokosmilch is milk. Röstzwiebeln are not onions.
+    """
+    if word.startswith("röst"):
+        return False
+    stems = [word[: len(word) - cut] for cut in range(3) if len(word) - cut >= len(rule)]
+    if len(rule) < 3 and rule != "öl":
+        return word == rule or word in (rule + "er", rule + "n")
+    return any(stem == rule or stem.endswith(rule) for stem in stems)
+
+
+def unit_mistakes(ingredients: list[dict[str, Any]]) -> list[str]:
+    """Return ingredients with a unit no cook would use, like flour in ml."""
+    mistakes = []
+    for ingredient in ingredients:
+        unit = normalize_amount(None, ingredient.get("unit"))[1]
+        if unit is None:
+            continue
+        words = re.findall(r"[a-zäöüß]+", re.sub(r"\(.*?\)", " ", name_key(ingredient["name"])))
+        for names, wrong, instead in UNIT_RULES:
+            if unit in wrong and any(
+                _names_the(word, rule) for word in words for rule in names
+            ):
+                mistakes.append(f"{ingredient['name']} in {unit}: use {instead}")
+                break
+    return mistakes
+
+
+def product_key(name: str) -> str:
+    """Return a key under which Zwiebel, Zwiebeln and Zwiebeln (rot) are one product."""
+    words = re.sub(r"\(.*?\)", " ", name_key(name)).split()
+    if not words:
+        return name_key(name)
+    last = words[-1]
+    if len(last) > 4 and last[-2:] in ("en", "ln", "rn", "ns"):
+        words[-1] = last[:-1]
+    return " ".join(words)
 
 
 def normalize_amount(
@@ -84,8 +204,18 @@ def format_amount(amount: float | None, unit: str | None) -> str:
         amount, unit = amount / 1000, "kg"
     elif unit == "ml" and amount >= 1000:
         amount, unit = amount / 1000, "l"
+    elif unit in PLURALS and amount > 1 + EPSILON:
+        unit = PLURALS[unit]
     text = f"{round(amount, 2):g}".replace(".", ",")
+    if unit not in ("g", "kg", "ml", "l"):
+        # Half a lemon, not 0,5 of one.
+        whole = int(amount + EPSILON)
+        if fraction := FRACTIONS.get(round(amount - whole, 2)):
+            text = f"{whole or ''}{fraction}"
     return f"{text} {unit}" if unit else text
+
+
+FRACTIONS = {0.25: "¼", 0.5: "½", 0.75: "¾"}
 
 
 def parse_date(value: str) -> date:
@@ -118,6 +248,9 @@ class KuechenplanStore:
         self.adhoc: list[dict[str, Any]] = []
         self.cook_log: list[dict[str, Any]] = []
         self.cooking: dict[str, Any] | None = None
+        self.appliances: list[dict[str, Any]] = []
+        self.purchases: list[dict[str, Any]] = []
+        self.consumed_until: str | None = None
         self._cancel_timer: Callable[[], None] | None = None
         self.shopping: list[dict[str, Any]] = []
 
@@ -136,8 +269,33 @@ class KuechenplanStore:
             self.adhoc = data.get("adhoc", [])
             self.cook_log = data.get("cook_log", [])
             self.cooking = data.get("cooking")
+            self.appliances = data.get("appliances", [])
+            self.purchases = data.get("purchases", [])
+            self.consumed_until = data.get("consumed_until")
+            self._normalize_units()
         self.async_refresh(notify=False)
+        self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
         self._arm_timer()
+
+    def _normalize_units(self) -> None:
+        """Bring units written before the singular forms existed in line."""
+        for recipe in self.recipes.values():
+            for ingredient in recipe["ingredients"]:
+                ingredient["unit"] = normalize_amount(None, ingredient["unit"])[1]
+        for item in [*self.inventory, *self.manual]:
+            item["unit"] = normalize_amount(None, item["unit"])[1]
+
+        def _key(base: str) -> str:
+            name, _, rest = base.partition("|")
+            unit, _, store = rest.partition("|")
+            return f"{name}|{normalize_amount(None, unit)[1] or ''}|{store}"
+
+        for amounts in (self.bought, self.hidden):
+            merged: dict[str, float] = {}
+            for base, value in amounts.items():
+                merged[_key(base)] = merged.get(_key(base), 0) + value
+            amounts.clear()
+            amounts.update(merged)
 
     @callback
     def async_refresh(self, notify: bool = True) -> None:
@@ -156,9 +314,30 @@ class KuechenplanStore:
             self.cooking["updated_at"] < oldest or self.cooking_view() is None
         ):
             self.cooking = None
+        self._consume_past_meals()
         self._rebuild_shopping()
         if notify:
             self._async_changed()
+
+    def _consume_past_meals(self) -> None:
+        """Take meals nobody marked as cooked out of the inventory once their day is over.
+
+        Bought food goes into the inventory, so it has to leave it again, or the
+        lists would think last week's chicken is still in the fridge.
+        """
+        today = self.today().isoformat()
+        # Only days after this version first ran, older plans predate the bookkeeping.
+        since = self.consumed_until or today
+        for key in sorted(self.days):
+            day = self.days[key]
+            if (
+                since <= key < today
+                and day["status"] == STATUS_PLANNED
+                and not day.get("consumed")
+            ):
+                self._consume_inventory(day)
+                day["consumed"] = True
+        self.consumed_until = today
 
     @staticmethod
     def today() -> date:
@@ -222,6 +401,10 @@ class KuechenplanStore:
     def _store_recipe(self, recipe: dict[str, Any]) -> str:
         """Normalize and store a recipe."""
         recipe_id = recipe.get("id") or slugify(recipe["name"])
+        if wrong := unit_mistakes(recipe["ingredients"]):
+            raise HomeAssistantError(
+                f"{recipe['name']}: units no cook would use. " + "; ".join(wrong)
+            )
         ingredients = []
         for ingredient in recipe["ingredients"]:
             amount, unit = normalize_amount(
@@ -232,12 +415,25 @@ class KuechenplanStore:
                     "name": ingredient["name"],
                     "amount": amount,
                     "unit": unit,
+                    "size": ingredient.get("size") or None,
+                    "pack": self._pack(ingredient.get("pack"), ingredient.get("unit")),
                     "store": self._known_store(ingredient.get("store")),
                     "section": ingredient.get("section") or FALLBACK_SECTION,
                     "fresh": ingredient.get("fresh", False),
                     "staple": ingredient.get("staple", False),
                 }
             )
+        steps = [
+            self._build_step(step, recipe["ingredients"], ingredients)
+            for step in recipe["steps"]
+        ]
+        appliances: list[str] = []
+        for name in [
+            *recipe.get("appliances", []),
+            *(step["appliance"] for step in steps if step.get("appliance")),
+        ]:
+            if name_key(name) not in map(name_key, appliances):
+                appliances.append(name)
         self.recipes[recipe_id] = {
             "id": recipe_id,
             "name": recipe["name"],
@@ -245,12 +441,89 @@ class KuechenplanStore:
             "servings": recipe["servings"],
             "minutes": recipe["minutes"],
             "ingredients": ingredients,
-            "steps": recipe["steps"],
+            "steps": steps,
             "tags": recipe.get("tags", []),
             "rice": recipe.get("rice", False),
+            "appliances": appliances,
             "source": recipe.get("source"),
         }
         return recipe_id
+
+    @staticmethod
+    def _pack(pack: dict[str, Any] | None, unit: str | None) -> dict[str, Any] | None:
+        """Store a pack size in the ingredient's base unit, or drop it if they differ."""
+        if not pack:
+            return None
+        amount, pack_unit = normalize_amount(pack["amount"], pack.get("unit") or unit)
+        if pack_unit != normalize_amount(None, unit)[1]:
+            return None
+        return {
+            "amount": amount,
+            "unit": pack_unit,
+            "price": pack.get("price"),
+            "label": pack.get("label") or None,
+        }
+
+    @staticmethod
+    def _build_step(
+        step: dict[str, Any],
+        given: list[dict[str, Any]],
+        ingredients: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Normalize a step, its ingredients must be ones of the recipe."""
+        built = {key: value for key, value in step.items() if key != "uses"}
+        uses = []
+        for use in step.get("uses", []):
+            wanted = name_key(use["name"])
+            matches = [
+                index
+                for index, item in enumerate(ingredients)
+                if name_key(item["name"]) == wanted
+            ] or [
+                index
+                for index, item in enumerate(ingredients)
+                if wanted in name_key(item["name"])
+            ]
+            if len(matches) != 1:
+                raise HomeAssistantError(
+                    f"Step uses '{use['name']}', which is not exactly one of the "
+                    "ingredients"
+                )
+            index = matches[0]
+            amount = use.get("amount")
+            if amount is not None:
+                amount = normalize_amount(amount, given[index].get("unit"))[0]
+            uses.append({"name": ingredients[index]["name"], "amount": amount})
+        if uses:
+            built["uses"] = uses
+        return built
+
+    @callback
+    def async_delete_recipe(self, recipe_id: str) -> None:
+        """Delete a recipe, past meals keep its name."""
+        recipe = self.recipes.get(recipe_id)
+        if recipe is None:
+            raise HomeAssistantError(f"Unknown recipe: {recipe_id}")
+        today = self.today().isoformat()
+        planned = sorted(
+            key
+            for key, day in self.days.items()
+            if day.get("recipe_id") == recipe_id
+            and day["status"] == STATUS_PLANNED
+            and key >= today
+        )
+        if planned or any(meal["recipe_id"] == recipe_id for meal in self.adhoc):
+            when = ", ".join(planned) or "spontan"
+            raise HomeAssistantError(
+                f"{recipe['name']} is still planned ({when}), change the plan first"
+            )
+        for day in self.days.values():
+            if day.get("recipe_id") == recipe_id:
+                day["title"] = recipe["name"]
+                day["recipe_id"] = None
+        del self.recipes[recipe_id]
+        self._rebuild_shopping()
+        self._async_changed()
 
     def _known_store(self, store: str | None) -> str:
         """Return a valid store ID, accepting IDs and names."""
@@ -350,10 +623,13 @@ class KuechenplanStore:
         second_day = self.days.pop(second_key, None)
         if first_day is None and second_day is None:
             raise HomeAssistantError("Both days are empty")
-        if first_day is not None:
-            self.days[second_key] = {**first_day, "date": second_key}
-        if second_day is not None:
-            self.days[first_key] = {**second_day, "date": first_key}
+        today = self.today().isoformat()
+        for day, key in ((first_day, second_key), (second_day, first_key)):
+            if day is not None:
+                moved = {**day, "date": key}
+                if key >= today:
+                    moved.pop("consumed", None)
+                self.days[key] = moved
         if self.cooking and self.cooking.get("date") in (first_key, second_key):
             self.cooking["date"] = (
                 second_key if self.cooking["date"] == first_key else first_key
@@ -375,8 +651,13 @@ class KuechenplanStore:
         if day is None:
             raise HomeAssistantError(f"Nothing planned on {when}")
         used: list[str] = []
-        if status == STATUS_COOKED and day["status"] != STATUS_COOKED:
+        if (
+            status == STATUS_COOKED
+            and day["status"] != STATUS_COOKED
+            and not day.get("consumed")
+        ):
             used = self._consume_inventory(day, servings)
+            day["consumed"] = True
         day["status"] = status
         self._end_cooking(day_key=when.isoformat())
         if servings:
@@ -402,11 +683,20 @@ class KuechenplanStore:
             if ingredient["amount"] is None:
                 continue
             remaining = ingredient["amount"] * factor
+            # What was bought for the plan is used first, then what was at home.
+            store, _ = self._buy_store(day, ingredient)
+            base = f"{name_key(ingredient['name'])}|{ingredient['unit'] or ''}|{store}"
+            covered = min(remaining, self.bought.get(base, 0))
+            if covered > EPSILON:
+                self.bought[base] = round(self.bought[base] - covered, 3)
+                remaining -= covered
+            if remaining <= EPSILON:
+                continue
             matches = sorted(
                 (
                     item
                     for item in self.inventory
-                    if name_key(item["name"]) == name_key(ingredient["name"])
+                    if product_key(item["name"]) == product_key(ingredient["name"])
                     and item["unit"] == ingredient["unit"]
                     and item["amount"] is not None
                 ),
@@ -595,12 +885,14 @@ class KuechenplanStore:
         maybe_home: set[str] = set()
         for item in self.inventory:
             if item["amount"] is None:
-                maybe_home.add(name_key(item["name"]))
+                maybe_home.add(product_key(item["name"]))
             else:
-                key = (name_key(item["name"]), item["unit"])
+                key = (product_key(item["name"]), item["unit"])
                 stock[key] = stock.get(key, 0) + item["amount"]
 
         rows: dict[tuple[str, str | None], dict[str, Any]] = {}
+        # What was bought for the plan covers its meals before anything at home does.
+        earmarked = dict(self.bought)
         # Ad hoc meals come first, they are cooked before anything planned.
         for meal in self.adhoc:
             recipe = self.recipes.get(meal["recipe_id"])
@@ -611,7 +903,8 @@ class KuechenplanStore:
             for ingredient in recipe["ingredients"]:
                 if not ingredient["staple"]:
                     self._add_need(
-                        rows, now, recipe, ingredient, factor, stock, maybe_home, today
+                        rows, now, recipe, ingredient, factor, stock, maybe_home, today,
+                        earmarked,
                     )
         for key in sorted(self.days):
             day = self.days[key]
@@ -622,7 +915,8 @@ class KuechenplanStore:
             for ingredient in recipe["ingredients"]:
                 if not ingredient["staple"]:
                     self._add_need(
-                        rows, day, recipe, ingredient, factor, stock, maybe_home, today
+                        rows, day, recipe, ingredient, factor, stock, maybe_home, today,
+                        earmarked,
                     )
 
         needs: dict[str, float] = {}
@@ -647,8 +941,10 @@ class KuechenplanStore:
             for item in self.manual
             if not (item["done"] and item["done_at"] and item["done_at"] < cutoff)
         ]
+        self.purchases = [item for item in self.purchases if item["at"] >= cutoff]
         self.shopping = sorted(
-            [*self._allocate(rows), *self.manual], key=self._sort_key
+            self._merge([*self._allocate(rows), *self.manual]),
+            key=self._sort_key,
         )
 
     def _add_need(
@@ -661,36 +957,32 @@ class KuechenplanStore:
         stock: dict[tuple[str, str | None], float],
         maybe_home: set[str],
         today: date,
+        earmarked: dict[str, float],
     ) -> None:
         """Add what one ingredient of one meal still needs to the rows."""
         name = name_key(ingredient["name"])
+        product = product_key(ingredient["name"])
         amount = ingredient["amount"]
         unit = ingredient["unit"]
+        store, offer = self._buy_store(day, ingredient)
+        base = f"{name}|{unit or ''}|{store}"
         from_stock = 0.0
         if amount is not None:
             amount = round(amount * factor, 3)
-            from_stock = min(amount, stock.get((name, unit), 0))
-            stock[(name, unit)] = stock.get((name, unit), 0) - from_stock
+            bought = min(amount, earmarked.get(base, 0))
+            earmarked[base] = earmarked.get(base, 0) - bought
+            from_stock = min(amount - bought, stock.get((product, unit), 0))
+            stock[(product, unit)] = stock.get((product, unit), 0) - from_stock
             amount = round(amount - from_stock, 3)
             if amount <= EPSILON:
                 return
-        elif any(key[0] == name and value > EPSILON for key, value in stock.items()):
+        elif any(key[0] == product and value > EPSILON for key, value in stock.items()):
             return
         other_unit = any(
-            key[0] == name and key[1] != unit and value > EPSILON
+            key[0] == product and key[1] != unit and value > EPSILON
             for key, value in stock.items()
         )
 
-        store = ingredient["store"]
-        offer = None
-        for candidate in day.get("offers", []):
-            wanted = name_key(candidate["item"])
-            if wanted in name or name in wanted:
-                offer = candidate.get("label") or "Angebot"
-                store = self._known_store(candidate.get("store") or store)
-                break
-
-        base = f"{name}|{unit or ''}|{store}"
         buy_on = self._buy_on(
             date.fromisoformat(day["date"]), ingredient["fresh"], today
         )
@@ -710,10 +1002,16 @@ class KuechenplanStore:
                 "offer": None,
                 "for": [],
                 "from_stock": 0.0,
-                "maybe_home": name in maybe_home or other_unit,
+                "maybe_home": product in maybe_home or other_unit,
                 "done": False,
+                "uses": [],
+                "pack": None,
+                "location": self._location_for(
+                    ingredient["section"], ingredient["fresh"]
+                ),
             },
         )
+        row["pack"] = row["pack"] or ingredient.get("pack")
         row["qty"] = round(row["qty"] + (amount if amount is not None else 1), 3)
         if amount is not None:
             row["amount"] = row["qty"]
@@ -721,6 +1019,21 @@ class KuechenplanStore:
         row["offer"] = row["offer"] or offer
         if recipe["name"] not in row["for"]:
             row["for"].append(recipe["name"])
+        row["uses"].append(
+            {"title": recipe["name"], "date": day["date"], "amount": amount}
+        )
+
+    def _buy_store(
+        self, day: dict[str, Any], ingredient: dict[str, Any]
+    ) -> tuple[str, str | None]:
+        """Return where an ingredient is bought for a meal, and the offer if any."""
+        name = name_key(ingredient["name"])
+        for candidate in day.get("offers", []):
+            wanted = name_key(candidate["item"])
+            if wanted in name or name in wanted:
+                store = self._known_store(candidate.get("store") or ingredient["store"])
+                return store, candidate.get("label") or "Angebot"
+        return ingredient["store"], None
 
     def _allocate(
         self, rows: dict[tuple[str, str | None], dict[str, Any]]
@@ -744,9 +1057,149 @@ class KuechenplanStore:
                 qty = round(qty - covered, 3)
             row["qty"] = qty
             if row["amount"] is not None:
-                row["amount"] = qty
+                row["amount"] = (
+                    float(ceil(qty - EPSILON)) if row["unit"] in BOUGHT_WHOLE else qty
+                )
             result.append(row)
         return result
+
+    @staticmethod
+    def _amount_text(parts: list[dict[str, Any]]) -> str:
+        """Add up amounts per unit, like '650 g' or '250 g + 1 Packung'."""
+        totals: dict[str | None, float | None] = {}
+        for part in parts:
+            unit, amount = part["unit"], part["amount"]
+            if amount is None:
+                totals.setdefault(unit, None)
+            else:
+                totals[unit] = round((totals.get(unit) or 0) + amount, 3)
+        texts = [format_amount(amount, unit) for unit, amount in totals.items()]
+        return " + ".join(text for text in texts if text)
+
+    @staticmethod
+    def _location_for(section: str, fresh: bool) -> str:
+        """Guess where something bought goes."""
+        if section == "Tiefkühl":
+            return "Tiefkühler"
+        if fresh or section in ("Kühlregal", "Käse", "Fleisch und Fisch"):
+            return "Kühlschrank"
+        return "Vorrat"
+
+    @staticmethod
+    def _packs(
+        need: float, unit: str | None, pack: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Round a need up to whole packs, if the pack size is known."""
+        if not pack or pack.get("unit") != unit or not pack.get("amount"):
+            return None
+        count = max(1, ceil(need / pack["amount"] - EPSILON))
+        size = format_amount(pack["amount"], unit)
+        label = pack.get("label") or ""
+        return {
+            "amount": round(count * pack["amount"], 3),
+            "text": (f"{count} × " if count > 1 else "")
+            + size
+            + (f" ({label})" if label else ""),
+            "price": round(count * pack["price"], 2)
+            if pack.get("price") is not None
+            else None,
+        }
+
+    def _merge(self, parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Show every product once per store, whatever recipes and trips need it."""
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for part in parts:
+            groups.setdefault((product_key(part["name"]), part["store"]), []).append(
+                part
+            )
+        rows = []
+        for key, members in groups.items():
+            waiting = [part for part in members if not part["done"]]
+            if waiting:
+                trip = min(part["buy_on"] or "" for part in waiting)
+                due = [part for part in waiting if (part["buy_on"] or "") == trip]
+            else:
+                trip, due = "", members
+            later: dict[str, list[dict[str, Any]]] = {}
+            for part in waiting:
+                if part not in due:
+                    later.setdefault(part["buy_on"], []).append(part)
+            plan = [part for part in due if part["source"] == "plan"]
+            units = {part["unit"] for part in due}
+            single = len(units) == 1 and all(part["amount"] is not None for part in due)
+            # The recipe's name for the product beats an own entry's spelling.
+            first = plan[0] if plan else due[0]
+            amount = round(sum(part["amount"] for part in due), 3) if single else None
+            pack = next((part["pack"] for part in plan if part.get("pack")), None)
+            packs = self._packs(amount, first["unit"], pack) if amount else None
+            leftover = round(packs["amount"] - amount, 3) if packs else 0.0
+            row_id = (
+                due[0]["id"]
+                if len(members) == 1
+                else sha1("|".join(key).encode()).hexdigest()[:16]
+            )
+            stored = [p for p in self.purchases if p["row"] == row_id]
+            rows.append(
+                {
+                    "id": row_id,
+                    "source": "plan"
+                    if all(part["source"] == "plan" for part in members)
+                    else "manual"
+                    if all(part["source"] == "manual" for part in members)
+                    else "mixed",
+                    "name": first["name"],
+                    "amount": amount,
+                    "unit": first["unit"] if single else None,
+                    "amount_text": packs["text"] if packs else self._amount_text(due),
+                    "need_text": self._amount_text(due) if packs else None,
+                    "leftover": leftover,
+                    "leftover_text": format_amount(leftover, first["unit"])
+                    if leftover > EPSILON
+                    else None,
+                    "price": packs["price"] if packs and waiting else None,
+                    "stored": {
+                        "amount": format_amount(
+                            sum(p["amount"] for p in stored), stored[0]["unit"]
+                        ),
+                        "location": stored[0]["location"],
+                    }
+                    if stored
+                    else None,
+                    "qty": round(sum(part.get("qty", 0) for part in plan), 3),
+                    "store": first["store"],
+                    "section": first["section"],
+                    "location": first.get("location"),
+                    "buy_on": trip or None,
+                    "later": [
+                        {"buy_on": buy_on, "amount": self._amount_text(items)}
+                        for buy_on, items in sorted(later.items())
+                    ],
+                    "offer": next(
+                        (part["offer"] for part in members if part["offer"]), None
+                    ),
+                    "for": list(
+                        dict.fromkeys(name for part in members for name in part["for"])
+                    ),
+                    "uses": sorted(
+                        (use for part in members for use in part.get("uses", [])),
+                        key=lambda use: use["date"],
+                    ),
+                    "from_stock": round(sum(part["from_stock"] for part in plan), 3),
+                    "maybe_home": any(part["maybe_home"] for part in due),
+                    "done": not waiting,
+                    "part_ids": [part["id"] for part in members],
+                    "members": [
+                        {
+                            "id": part["id"],
+                            "source": part["source"],
+                            "base": part.get("base"),
+                            "qty": part.get("qty"),
+                        }
+                        for part in due
+                    ],
+                }
+            )
+        return rows
 
     def _sort_key(self, item: dict[str, Any]) -> tuple[Any, ...]:
         """Sort by store, trip and walking order."""
@@ -758,6 +1211,21 @@ class KuechenplanStore:
             sections.index(section) if section in sections else len(sections),
             name_key(item["name"]),
         )
+
+    def shopping_estimates(self) -> dict[str, dict[str, Any]]:
+        """Return per store what the open items cost, as far as prices are known."""
+        result = {}
+        for store in self.settings.stores:
+            open_items = [
+                item for item in self.shopping if item["store"] == store and not item["done"]
+            ]
+            priced = [item["price"] for item in open_items if item["price"] is not None]
+            result[store] = {
+                "total": round(sum(priced), 2) if priced else None,
+                "priced": len(priced),
+                "open": len(open_items),
+            }
+        return result
 
     def _shopping_counts(self) -> dict[str, int]:
         """Return the number of open items per store."""
@@ -808,30 +1276,104 @@ class KuechenplanStore:
         self.manual.append(item)
         self._rebuild_shopping()
         self._async_changed()
-        return item
+        # It may have joined a row of the same product.
+        return self._find_shopping(item["id"])
 
     def _find_shopping(self, item_id: str) -> dict[str, Any]:
-        """Return a shopping item."""
+        """Return a shopping row, also by the ID of one of its parts."""
         for item in self.shopping:
             if item["id"] == item_id:
                 return item
+        for item in self.shopping:
+            if item_id in item["part_ids"]:
+                return item
         raise HomeAssistantError(f"Unknown shopping item: {item_id}")
+
+    def _find_manual(self, item_id: str) -> dict[str, Any] | None:
+        """Return an item someone added themselves."""
+        return next((item for item in self.manual if item["id"] == item_id), None)
 
     @callback
     def async_set_shopping_done(self, item_id: str, done: bool) -> None:
-        """Tick or untick a shopping item."""
+        """Tick or untick a row; what is left over from whole packs goes home."""
         item = self._find_shopping(item_id)
         if item["done"] == done:
             return
-        if item["source"] == "manual":
-            item["done"] = done
-            item["done_at"] = dt_util.utcnow().isoformat() if done else None
-        else:
-            current = self.bought.get(item["base"], 0)
-            change = item["qty"] if done else -item["qty"]
-            self.bought[item["base"]] = max(0, round(current + change, 3))
+        now = dt_util.utcnow().isoformat()
+        for member in item["members"]:
+            if member["source"] == "manual":
+                if manual := self._find_manual(member["id"]):
+                    manual["done"] = done
+                    manual["done_at"] = now if done else None
+            else:
+                # Bought for the plan stays the plan's until the meal is cooked.
+                current = self.bought.get(member["base"], 0)
+                change = member["qty"] if done else -member["qty"]
+                self.bought[member["base"]] = max(0, round(current + change, 3))
+        if done and item["leftover"] > EPSILON:
+            location = item["location"] or DEFAULT_LOCATION
+            self._stock_change(item["name"], item["unit"], item["leftover"], location)
+            self.purchases.append(
+                {
+                    "id": ulid_now(),
+                    "row": item["id"],
+                    "name": item["name"],
+                    "unit": item["unit"],
+                    "amount": item["leftover"],
+                    "location": location,
+                    "at": now,
+                }
+            )
+        if not done:
+            for purchase in [p for p in self.purchases if p["row"] == item["id"]]:
+                self._stock_change(purchase["name"], purchase["unit"], -purchase["amount"])
+                self.purchases.remove(purchase)
         self._rebuild_shopping()
         self._async_changed()
+
+    def _stock_change(
+        self, name: str, unit: str | None, amount: float, location: str | None = None
+    ) -> None:
+        """Add to or take from the inventory, by product."""
+        matches = [
+            item
+            for item in self.inventory
+            if product_key(item["name"]) == product_key(name)
+            and item["unit"] == unit
+            and item["amount"] is not None
+        ]
+        now = dt_util.utcnow().isoformat()
+        if amount > 0:
+            target = next(
+                (item for item in matches if item["location"] == location),
+                matches[0] if matches else None,
+            )
+            if target is None:
+                self.inventory.append(
+                    {
+                        "id": ulid_now(),
+                        "name": name,
+                        "amount": round(amount, 3),
+                        "unit": unit,
+                        "location": location or DEFAULT_LOCATION,
+                        "best_before": None,
+                        "updated_at": now,
+                    }
+                )
+            else:
+                target["amount"] = round(target["amount"] + amount, 3)
+                target["updated_at"] = now
+            return
+        remaining = -amount
+        for item in matches:
+            taken = min(item["amount"], remaining)
+            item["amount"] = round(item["amount"] - taken, 3)
+            item["updated_at"] = now
+            remaining -= taken
+            if item["amount"] <= EPSILON:
+                self.inventory.remove(item)
+            if remaining <= EPSILON:
+                break
 
     @callback
     def async_update_manual_item(
@@ -839,26 +1381,30 @@ class KuechenplanStore:
     ) -> None:
         """Change an item that does not come from the plan."""
         item = self._find_shopping(item_id)
-        if item["source"] != "manual":
+        if item["source"] != "manual" or len(item["members"]) != 1:
+            return
+        manual = self._find_manual(item["members"][0]["id"])
+        if manual is None:
             return
         if name:
-            item["name"] = name
-        item["buy_on"] = buy_on
+            manual["name"] = name
+        manual["buy_on"] = buy_on
         self._rebuild_shopping()
         self._async_changed()
 
     @callback
     def async_remove_shopping_items(self, item_ids: list[str]) -> None:
-        """Remove shopping items, plan items stay away until the need grows."""
-        for item_id in item_ids:
-            item = self._find_shopping(item_id)
-            if item["source"] == "manual":
-                self.manual.remove(item)
-                continue
-            base = item["base"]
-            if item["done"]:
-                self.bought[base] = max(0, self.bought.get(base, 0) - item["qty"])
-            self.hidden[base] = round(self.hidden.get(base, 0) + item["qty"], 3)
+        """Remove shopping rows, plan parts stay away until the need grows."""
+        for item in [self._find_shopping(item_id) for item_id in item_ids]:
+            for member in item["members"]:
+                if member["source"] == "manual":
+                    if manual := self._find_manual(member["id"]):
+                        self.manual.remove(manual)
+                    continue
+                base = member["base"]
+                if item["done"]:
+                    self.bought[base] = max(0, self.bought.get(base, 0) - member["qty"])
+                self.hidden[base] = round(self.hidden.get(base, 0) + member["qty"], 3)
         self._rebuild_shopping()
         self._async_changed()
 
@@ -1010,6 +1556,33 @@ class KuechenplanStore:
         self.preferences = text
         self._async_changed()
 
+    @callback
+    def async_set_appliances(self, appliances: list[dict[str, Any]]) -> None:
+        """Replace the kitchen appliances of the household."""
+        kept: dict[str, dict[str, Any]] = {}
+        for appliance in appliances:
+            name = " ".join(appliance["name"].split())
+            if name:
+                kept.setdefault(
+                    name_key(name),
+                    {"name": name, "note": (appliance.get("note") or "").strip()},
+                )
+        self.appliances = list(kept.values())
+        self._async_changed()
+
+    def missing_appliances(self, recipe_ids: list[str]) -> list[str]:
+        """Return appliances recipes need that the household does not list."""
+        if not self.appliances:
+            return []
+        have = {name_key(item["name"]) for item in self.appliances}
+        missing: list[str] = []
+        for recipe_id in recipe_ids:
+            recipe = self.recipes.get(recipe_id) or {}
+            for name in recipe.get("appliances", []):
+                if name_key(name) not in have and name not in missing:
+                    missing.append(name)
+        return missing
+
     def audit_view(self) -> dict[str, Any]:
         """Return the state of the counts."""
         return {
@@ -1039,12 +1612,14 @@ class KuechenplanStore:
             "plan_weekdays": self.settings.plan_weekdays,
             "stores": self.stores_view(),
             "shopping": self.shopping,
+            "shopping_estimates": self.shopping_estimates(),
             "inventory": self.sorted_inventory(),
             "expiring": self.expiring(),
             "locations": LOCATIONS,
             "audit": self.audit_view(),
             "adhoc": [self.adhoc_view(meal) for meal in self.adhoc],
             "cooking": self.cooking_view(),
+            "appliances": self.appliances,
             "recipes": [
                 {
                     **self.recipes[item["id"]],
@@ -1062,14 +1637,15 @@ class KuechenplanStore:
     ) -> dict[str, Any]:
         """Compare a recipe with the inventory."""
         factor = (servings or recipe["servings"]) / recipe["servings"]
-        expiring = {name_key(item["name"]) for item in self.expiring()}
+        expiring = {product_key(item["name"]) for item in self.expiring()}
         stock_per_ingredient = []
         missing = []
+        missing_names = []
         maybe = []
         uses_expiring = []
         for ingredient in recipe["ingredients"]:
-            key = name_key(ingredient["name"])
-            stock = [item for item in self.inventory if name_key(item["name"]) == key]
+            key = product_key(ingredient["name"])
+            stock = [item for item in self.inventory if product_key(item["name"]) == key]
             same_unit = [
                 item
                 for item in stock
@@ -1099,9 +1675,11 @@ class KuechenplanStore:
                 missing.append(
                     f"{amount} {ingredient['name']}" if amount else ingredient["name"]
                 )
+                missing_names.append(ingredient["name"])
         return {
             "stock": stock_per_ingredient,
             "missing": missing,
+            "missing_names": missing_names,
             "maybe": maybe,
             "uses_expiring": uses_expiring,
         }
@@ -1157,10 +1735,22 @@ class KuechenplanStore:
                     "name": recipe["name"],
                     "minutes": recipe["minutes"],
                     "tags": recipe["tags"],
+                    "times_cooked": len(cooked),
                     "last_cooked": cooked[-1]["date"] if cooked else None,
+                    "last_rating": ratings[-1] if ratings else None,
                     "average_rating": round(sum(ratings) / len(ratings), 1)
                     if ratings
                     else None,
+                    "history": [
+                        {
+                            "date": day["date"],
+                            "rating": day["rating"],
+                            "comment": day["comment"],
+                            "servings": day["servings"],
+                        }
+                        for day in reversed(cooked)
+                        if day["rating"] or day["comment"]
+                    ],
                 }
             )
         return recipes
@@ -1177,6 +1767,7 @@ class KuechenplanStore:
             "fresh_shopping_weekday": self.settings.fresh_weekday,
             "next_plan_day": self.next_plan_day().isoformat(),
             "preferences": self.preferences,
+            "appliances": self.appliances,
             "stores": self.stores_view(),
             "upcoming_plan": [
                 self._compact_day(day)
@@ -1231,10 +1822,14 @@ class KuechenplanStore:
         return {
             "id": item["id"],
             "name": item["name"],
-            "amount": format_amount(item["amount"], item["unit"]),
+            "amount": item["amount_text"],
+            "need": item["need_text"],
+            "left_over": item["leftover_text"],
+            "price": item["price"],
             "store": item["store"],
             "section": item["section"],
             "buy_on": item["buy_on"],
+            "later": item["later"],
             "offer": item["offer"],
             "for": item["for"],
             "source": item["source"],
@@ -1266,4 +1861,7 @@ class KuechenplanStore:
             "adhoc": self.adhoc,
             "cook_log": self.cook_log,
             "cooking": self.cooking,
+            "appliances": self.appliances,
+            "purchases": self.purchases,
+            "consumed_until": self.consumed_until,
         }

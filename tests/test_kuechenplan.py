@@ -372,6 +372,20 @@ async def test_todo_entity_ticks_and_deletes(hass: HomeAssistant, mcp: Client) -
     assert "Hackfleisch" not in items
     assert items["Kaffee"]["source"] == "manual"
 
+    # Ticking an own entry with an amount keeps its name.
+    await mcp.call("add_shopping_items", items=[{"name": "Milch", "amount": 1, "unit": "l"}])
+    await hass.services.async_call(
+        "todo",
+        "update_item",
+        {"item": "Milch (1 l)", "status": "completed"},
+        target={"entity_id": "todo.kuchenplan_einkauf_rewe"},
+        blocking=True,
+    )
+    items = by_name(
+        (await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"]
+    )
+    assert items["Milch"]["done"] is True
+
     await mcp.call("apply_week_plan", days=[{"date": MONDAY, "recipe": PAD_KRA_PAO}])
     items = (await mcp.call("get_shopping_list", store="rewe"))["items"]
     assert "Hackfleisch" not in by_name(items)
@@ -578,3 +592,400 @@ async def test_cooking_session_survives_and_ends_with_the_meal(
     assert (await snapshot())["cooking"]["date"] == TUESDAY
     await mcp.call("mark_cooked", date=TUESDAY, rating=3)
     assert (await snapshot())["cooking"] is None
+
+
+QUESADILLAS = {
+    "name": "Quesadillas",
+    "servings": 2,
+    "minutes": 20,
+    "ingredients": [
+        {"name": "Hähnchenbrustfilet", "amount": 0.3, "unit": "kg", "store": "rewe"},
+        {"name": "Knoblauch", "amount": 1, "unit": "Zehen", "store": "rewe"},
+        {"name": "Zitrone", "amount": 0.5, "unit": "Stk.", "size": "mittelgroß"},
+        {"name": "Neutrales Öl", "amount": 2, "unit": "EL", "staple": True},
+    ],
+    "steps": [
+        {
+            "text": "1 EL Öl erhitzen, Hähnchen anbraten.",
+            "minutes": 6,
+            "uses": [{"name": "Hähnchen"}, {"name": "neutrales öl", "amount": 1}],
+        },
+        {
+            "text": "Im Airfryer knusprig backen.",
+            "minutes": 8,
+            "appliance": "Airfryer",
+            "setting": "190 °C",
+        },
+    ],
+    "appliances": ["Thermomix"],
+}
+
+
+async def test_appliances_reach_the_planner_and_unknown_ones_are_flagged(
+    mcp: Client,
+) -> None:
+    """The planner knows the appliances and hears about ones the household lacks."""
+    result = await mcp.call("upsert_recipe", **QUESADILLAS)
+    assert "missing_appliances" not in result  # Nothing listed yet, nothing to check
+
+    result = await mcp.call(
+        "set_appliances",
+        appliances=[
+            {"name": "Airfryer", "note": "5,5 l"},
+            {"name": " Backofen "},
+            {"name": "airfryer"},
+        ],
+    )
+    assert result["appliances"] == [
+        {"name": "Airfryer", "note": "5,5 l"},
+        {"name": "Backofen", "note": ""},
+    ]
+    context = await mcp.call("get_planning_context")
+    assert [item["name"] for item in context["appliances"]] == ["Airfryer", "Backofen"]
+
+    result = await mcp.call("set_day", date=MONDAY, recipe=QUESADILLAS)
+    assert result["missing_appliances"] == ["Thermomix"]
+    recipe = await mcp.call("get_recipe", recipe_id="quesadillas")
+    assert recipe["appliances"] == ["Thermomix", "Airfryer"]
+
+    result = await mcp.call(
+        "upsert_recipe", **{**QUESADILLAS, "appliances": []}
+    )
+    assert "missing_appliances" not in result
+
+
+async def test_steps_carry_their_ingredients_and_units_read_naturally(
+    mcp: Client,
+) -> None:
+    """Each step knows what goes in, counted units are singular and bought whole."""
+    await mcp.call("set_day", date=MONDAY, recipe=QUESADILLAS)
+    recipe = await mcp.call("get_recipe", recipe_id="quesadillas")
+    assert recipe["steps"][0]["uses"] == [
+        {"name": "Hähnchenbrustfilet", "amount": None},
+        {"name": "Neutrales Öl", "amount": 1},
+    ]
+    assert "uses" not in recipe["steps"][1]
+    knoblauch, zitrone = recipe["ingredients"][1:3]
+    assert knoblauch["unit"] == "Zehe"
+    assert zitrone["size"] == "mittelgroß"
+
+    items = by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])
+    assert items["Knoblauch"]["amount"] == "1 Zehe"
+    assert items["Zitrone"]["amount"] == "1 Stk."  # Half a lemon is still one to buy
+
+    await mcp.call("set_day", date=TUESDAY, recipe=QUESADILLAS, servings=6)
+    items = by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])
+    assert items["Knoblauch"]["amount"] == "4 Zehen"
+    assert items["Zitrone"]["amount"] == "2 Stk."
+
+    failed, error = await mcp.call_raw(
+        "upsert_recipe",
+        **{**QUESADILLAS, "steps": [{"text": "Braten", "uses": [{"name": "Tofu"}]}]},
+    )
+    assert failed
+    assert "Tofu" in error
+
+
+async def test_old_units_are_brought_in_line_on_load(
+    hass: HomeAssistant, mcp: Client, hass_storage
+) -> None:
+    """Plural units stored earlier merge with the singular ones, ticks included."""
+    await mcp.call("set_day", date=MONDAY, recipe=QUESADILLAS)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    # Ticks from before purchases went into the inventory.
+    data = hass_storage[DOMAIN]["data"]
+    data["recipes"]["quesadillas"]["ingredients"][1]["unit"] = "Zehen"
+    data["bought"] = {"knoblauch|Zehen|rewe": 1}
+    data["inventory"] = [
+        {
+            "id": "1",
+            "name": "Tomaten",
+            "amount": 2,
+            "unit": "Dosen",
+            "location": "Vorrat",
+            "best_before": None,
+            "updated_at": "2026-11-01T09:00:00+00:00",
+        }
+    ]
+    for key in ("appliances", "purchases", "consumed_until"):
+        data.pop(key)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    inventory = (await mcp.call("get_inventory"))["items"]
+    assert inventory[0]["unit"] == "Dose"
+    items = by_name(
+        (await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"]
+    )
+    assert items["Knoblauch"]["done"] is True
+    assert (await mcp.call("get_planning_context"))["appliances"] == []
+
+
+async def test_every_product_is_one_row_however_many_recipes_need_it(
+    hass: HomeAssistant, mcp: Client
+) -> None:
+    """One row per product: recipes, trips and own entries are folded into it."""
+    huhn = {"name": "Hähnchenbrustfilet", "amount": 350, "unit": "g", "store": "rewe",
+            "section": "Fleisch und Fisch", "fresh": True}
+    pfanne = {"name": "Pfanne", "servings": 2, "minutes": 20, "steps": [{"text": "Braten"}],
+              "ingredients": [huhn, {"name": "Zwiebel", "amount": 1, "unit": "Stk.", "store": "rewe"}]}
+    wraps = {"name": "Wraps", "servings": 2, "minutes": 20, "steps": [{"text": "Rollen"}],
+             "ingredients": [{**huhn, "amount": 300}]}
+    nudeln = {"name": "Nudeln", "servings": 2, "minutes": 20, "steps": [{"text": "Kochen"}],
+              "ingredients": [{**huhn, "amount": 200}]}
+    await mcp.call("apply_week_plan", days=[
+        {"date": MONDAY, "recipe": pfanne},
+        {"date": THURSDAY, "recipe": wraps},
+        {"date": FRIDAY, "recipe": nudeln},
+    ])
+    await mcp.call("add_shopping_items", items=[{"name": "Zwiebeln", "amount": 2, "unit": "Stk.", "store": "rewe"}])
+
+    items = (await mcp.call("get_shopping_list", store="rewe"))["items"]
+    rows = by_name(items)  # Fails on any second row with the same name
+    assert set(rows) == {"Hähnchenbrustfilet", "Zwiebel"}
+    huhn_row = rows["Hähnchenbrustfilet"]
+    assert huhn_row["amount"] == "350 g"  # Monday's part is due now
+    assert huhn_row["buy_on"] is None
+    assert huhn_row["later"] == [{"buy_on": WEDNESDAY, "amount": "500 g"}]
+    assert huhn_row["for"] == ["Pfanne", "Wraps", "Nudeln"]
+    assert rows["Zwiebel"]["amount"] == "3 Stk."  # Own entry and plan add up
+    await hass.async_block_till_done()
+    fresh = hass.states.get("sensor.kuchenplan_frischekauf_offen")
+    assert fresh.state == "1"  # The chicken still waits for Wednesday
+    assert fresh.attributes["next_trip"] == WEDNESDAY
+
+    # Ticking buys what is due now, the fresh part stays in the same row.
+    await mcp.call("set_shopping_item_done", id=huhn_row["id"])
+    rows = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])
+    assert rows["Hähnchenbrustfilet"]["amount"] == "500 g"
+    assert rows["Hähnchenbrustfilet"]["buy_on"] == WEDNESDAY
+    assert rows["Hähnchenbrustfilet"]["done"] is False
+    assert rows["Hähnchenbrustfilet"]["later"] == []
+
+    # The own entry and the plan part are ticked and removed together.
+    await mcp.call("set_shopping_item_done", id=rows["Zwiebel"]["id"])
+    rows = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])
+    assert rows["Zwiebel"]["done"] is True
+    await mcp.call("remove_shopping_items", ids=[rows["Zwiebel"]["id"]])
+    rows = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])
+    assert "Zwiebel" not in rows
+
+
+async def test_whole_packs_leave_a_leftover_at_home(
+    hass: HomeAssistant, mcp: Client, freezer
+) -> None:
+    """Ticking keeps the bought food for its meals, the rest of the pack goes home."""
+    huhn = {"name": "Hähnchenbrustfilet", "amount": 350, "unit": "g", "store": "rewe",
+            "section": "Fleisch und Fisch", "pack": {"amount": 400, "price": 4.49}}
+    pfanne = {"name": "Pfanne", "servings": 2, "minutes": 20, "steps": [{"text": "Braten"}],
+              "ingredients": [huhn]}
+    wraps = {"name": "Wraps", "servings": 2, "minutes": 20, "steps": [{"text": "Rollen"}],
+             "ingredients": [{**huhn, "amount": 300}]}
+    await mcp.call("apply_week_plan", days=[
+        {"date": MONDAY, "recipe": pfanne},
+        {"date": TUESDAY, "recipe": wraps},
+    ])
+    result = await mcp.call("get_shopping_list", store="rewe")
+    row = by_name(result["items"])["Hähnchenbrustfilet"]
+    assert row["amount"] == "2 × 400 g"
+    assert (row["need"], row["left_over"], row["price"]) == ("650 g", "150 g", 8.98)
+    assert result["estimates"]["rewe"] == {"total": 8.98, "priced": 1, "open": 1}
+
+    await mcp.call("set_shopping_item_done", id=row["id"])
+    inventory = (await mcp.call("get_inventory"))["items"]
+    assert [(item["name"], item["amount"], item["location"]) for item in inventory] == [
+        ("Hähnchenbrustfilet", 150, "Kühlschrank")
+    ]
+    rows = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])
+    assert rows["Hähnchenbrustfilet"]["done"] is True
+    assert rows["Hähnchenbrustfilet"]["id"] == row["id"]  # Same row, so it can be unticked
+
+    # Unticking takes the leftover back out, ticking again puts it back.
+    await mcp.call("set_shopping_item_done", id=row["id"], done=False)
+    assert (await mcp.call("get_inventory"))["items"] == []
+    await mcp.call("set_shopping_item_done", id=row["id"])
+
+    # Cooking uses what was bought for the meal, never the leftover.
+    await mcp.call("mark_cooked", date=MONDAY, rating=3)
+    assert (await mcp.call("get_inventory"))["items"][0]["amount"] == 150
+    rows = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])
+    assert rows["Hähnchenbrustfilet"]["done"] is True  # Tuesday's part is still bought
+
+    # Days later the test client's token has expired, the services still work.
+    freezer.move_to("2026-11-04 00:00:30+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    async def amount_left() -> float:
+        response = await hass.services.async_call(
+            DOMAIN, "get_inventory", {}, blocking=True, return_response=True
+        )
+        return response["items"][0]["amount"]
+
+    assert await amount_left() == 150  # Tuesday was eaten from what was bought for it
+    await hass.services.async_call(
+        DOMAIN, "mark_cooked", {"date": TUESDAY}, blocking=True
+    )
+    assert await amount_left() == 150  # Marked late, nothing is taken twice
+
+
+async def test_a_meal_that_was_not_bought_for_uses_the_inventory(
+    hass: HomeAssistant, mcp: Client, freezer
+) -> None:
+    """What the plan took from home leaves home once the day is over."""
+    await mcp.call("update_inventory", items=[{"name": "Hackfleisch", "amount": 500, "unit": "g"}])
+    await mcp.call("set_day", date=MONDAY, recipe=PAD_KRA_PAO)
+    freezer.move_to("2026-11-03 00:00:30+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    response = await hass.services.async_call(
+        DOMAIN, "get_inventory", {}, blocking=True, return_response=True
+    )
+    assert response["items"][0]["amount"] == 200
+
+
+async def test_meals_before_the_update_are_not_taken_from_the_inventory(
+    hass: HomeAssistant, mcp: Client, hass_storage
+) -> None:
+    """Old planned days do not empty the fridge on the first start of this version."""
+    await mcp.call("set_day", date=MONDAY, recipe=PAD_KRA_PAO)
+    await mcp.call("update_inventory", items=[{"name": "Hackfleisch", "amount": 500, "unit": "g"}])
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    data = hass_storage[DOMAIN]["data"]
+    data["days"]["2026-10-30"] = {**data["days"][MONDAY], "date": "2026-10-30"}
+    data.pop("consumed_until")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert (await mcp.call("get_inventory"))["items"][0]["amount"] == 500
+
+
+async def test_recipes_can_be_deleted_and_show_how_they_went(
+    hass: HomeAssistant, mcp: Client, hass_ws_client
+) -> None:
+    """Ratings and comments are kept per recipe, deleting keeps past meals readable."""
+    await mcp.call("apply_week_plan", days=[
+        {"date": MONDAY, "recipe": PAD_KRA_PAO},
+        {"date": TUESDAY, "recipe_id": "pad_kra_pao"},
+    ])
+    await mcp.call("mark_cooked", date=MONDAY, rating=3, comment="Mehr Basilikum")
+    await mcp.call("mark_cooked", date=TUESDAY, rating=2)
+
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe"})
+    await client.receive_json()
+    recipe = (await client.receive_json())["event"]["recipes"][0]
+    assert (recipe["times_cooked"], recipe["last_rating"]) == (2, 2)
+    assert [(item["date"], item["rating"], item["comment"]) for item in recipe["history"]] == [
+        (TUESDAY, 2, None),
+        (MONDAY, 3, "Mehr Basilikum"),
+    ]
+
+    await mcp.call("set_day", date=THURSDAY, recipe_id="pad_kra_pao")
+    failed, error = await mcp.call_raw("delete_recipe", recipe_id="pad_kra_pao")
+    assert failed and THURSDAY in error  # Still planned
+    await mcp.call("clear_day", date=THURSDAY)
+    await mcp.call("delete_recipe", recipe_id="pad_kra_pao")
+    assert (await mcp.call("search_recipes", query="Pad"))["recipes"] == []
+    days = (await mcp.call("get_plan", start=MONDAY, end=TUESDAY))["days"]
+    assert [day["title"] for day in days] == ["Pad Kra Pao", "Pad Kra Pao"]
+
+
+async def test_flour_in_millilitres_is_refused(mcp: Client) -> None:
+    """Dry goods in ml are a mistake no cook would make."""
+    kuchen = {"name": "Kuchen", "servings": 4, "minutes": 60, "steps": [{"text": "Backen"}],
+              "ingredients": [{"name": "Weizenmehl Type 405", "amount": 250, "unit": "ml"},
+                              {"name": "Milch", "amount": 200, "unit": "ml"}]}
+    failed, error = await mcp.call_raw("upsert_recipe", **kuchen)
+    assert failed and "Weizenmehl" in error and "Milch in" not in error
+    kuchen["ingredients"][0]["unit"] = "g"
+    await mcp.call("upsert_recipe", **kuchen)
+
+
+@pytest.mark.parametrize(
+    ("name", "unit", "wrong"),
+    [
+        ("Zucchini", "g", True),
+        ("Rote Paprika", "g", True),
+        ("Zwiebeln", "kg", True),
+        ("Kokosmilch", "g", True),
+        ("Gemüsebrühe", "g", True),
+        ("Rapsöl", "g", True),
+        ("Eier", "g", True),
+        ("Hackfleisch", "ml", True),
+        ("Zucker", "l", True),
+        ("Röstzwiebeln", "g", False),
+        ("Paprikapulver", "TL", False),
+        ("Zucchini", "Stk.", False),
+        ("Knoblauch", "Zehen", False),
+        ("Milch", "ml", False),
+        ("Eigelb", "Stk.", False),
+        ("Milchreis", "g", False),
+        ("Kartoffeln", "g", False),
+        ("Gehackte Tomaten", "g", False),
+    ],
+)
+def test_units_must_fit_the_ingredient(name: str, unit: str, wrong: bool) -> None:
+    """Every unit is checked in both directions, not only flour in ml."""
+    from custom_components.kuechenplan.store import unit_mistakes
+
+    assert bool(unit_mistakes([{"name": name, "unit": unit}])) is wrong
+
+
+async def test_ticking_covers_exactly_the_row_that_was_ticked(mcp: Client) -> None:
+    """Regressions from review: stores, trips, own entries and late own entries."""
+    hack = {"name": "Hackfleisch", "amount": 300, "unit": "g", "store": "rewe",
+            "section": "Fleisch und Fisch"}
+    meal = {"servings": 2, "minutes": 20, "steps": [{"text": "Braten"}]}
+    # Monday's Hackfleisch moves to Lidl through an offer, Tuesday's stays at REWE.
+    await mcp.call("apply_week_plan", days=[
+        {"date": MONDAY, "recipe": {**meal, "name": "Chili", "ingredients": [hack]},
+         "offers": [{"item": "Hackfleisch", "store": "lidl", "label": "-30 %"}]},
+        {"date": TUESDAY, "recipe": {**meal, "name": "Bolognese", "ingredients": [hack]}},
+    ])
+    rewe = by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])
+    await mcp.call("set_shopping_item_done", id=rewe["Hackfleisch"]["id"])
+    lidl = by_name((await mcp.call("get_shopping_list", store="lidl", include_done=True))["items"])
+    rewe = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])
+    assert (lidl["Hackfleisch"]["done"], rewe["Hackfleisch"]["done"]) == (False, True)
+
+    # A late own entry of the same product joins the row without an error.
+    result = await mcp.call("add_shopping_items", items=[
+        {"name": "Hackfleisch", "amount": 100, "unit": "g", "store": "lidl", "buy_on": WEDNESDAY}
+    ])
+    assert result["items"][0]["name"] == "Hackfleisch"
+
+    # Ticking a row with a plan part and an own entry says what was bought, once.
+    await mcp.call("set_day", date=THURSDAY, recipe={
+        **meal, "name": "Suppe",
+        "ingredients": [{"name": "Zwiebel", "amount": 1, "unit": "Stk.", "store": "rewe"}]})
+    await mcp.call("add_shopping_items", items=[{"name": "Zwiebeln", "amount": 2, "unit": "Stk.", "store": "rewe"}])
+    row = by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])["Zwiebel"]
+    await mcp.call("set_shopping_item_done", id=row["id"])
+    row = by_name((await mcp.call("get_shopping_list", store="rewe", include_done=True))["items"])["Zwiebel"]
+    assert (row["done"], row["amount"]) == (True, "3 Stk.")
+
+
+async def test_packs_count_own_entries_and_fresh_parts_stay_apart(mcp: Client) -> None:
+    """The pack rounding covers everything due, a due tick leaves the fresh part open."""
+    huhn = {"name": "Hähnchenbrustfilet", "amount": 300, "unit": "g", "store": "rewe",
+            "section": "Fleisch und Fisch", "fresh": True, "pack": {"amount": 400}}
+    meal = {"servings": 2, "minutes": 20, "steps": [{"text": "Braten"}]}
+    await mcp.call("apply_week_plan", days=[
+        {"date": THURSDAY, "recipe": {**meal, "name": "Curry", "ingredients": [huhn]}},
+        {"date": FRIDAY, "recipe": {**meal, "name": "Wraps", "ingredients": [{**huhn, "amount": 200, "fresh": False}]}},
+    ])
+    await mcp.call("add_shopping_items", items=[{"name": "Hähnchenbrustfilet", "amount": 250, "unit": "g", "store": "rewe"}])
+    row = by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])["Hähnchenbrustfilet"]
+    assert (row["amount"], row["need"], row["left_over"]) == ("2 × 400 g", "450 g", "350 g")
+    assert row["later"] == [{"buy_on": WEDNESDAY, "amount": "300 g"}]
+
+    await mcp.call("set_shopping_item_done", id=row["id"])
+    # The 350 g left over cover Thursday, Wednesday's trip needs no chicken anymore.
+    assert "Hähnchenbrustfilet" not in by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])
+    inventory = (await mcp.call("get_inventory"))["items"]
+    assert [(item["name"], item["amount"]) for item in inventory] == [("Hähnchenbrustfilet", 350)]

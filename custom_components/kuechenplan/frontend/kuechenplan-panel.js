@@ -33,12 +33,144 @@ const fmtKitchen = (value) => {
   const rest = FRACTIONS[Math.round((value - whole) * 100)];
   return rest ? `${whole || ""}${rest}` : fmtNumber(value);
 };
+// Counted units are stored in the singular, the plural is only for display.
+const PLURALS = {
+  Zehe: "Zehen", Dose: "Dosen", Packung: "Packungen", Prise: "Prisen", Scheibe: "Scheiben",
+  Flasche: "Flaschen", Glas: "Gläser", Knolle: "Knollen", Stange: "Stangen", Tube: "Tuben",
+  Kugel: "Kugeln", Tasse: "Tassen", Zweig: "Zweige", Blatt: "Blätter", Kopf: "Köpfe",
+  Becher: "Becher", Beutel: "Beutel", Bund: "Bund",
+};
+const SINGULARS = Object.fromEntries(
+  Object.entries(PLURALS).flatMap(([one, many]) => [[one.toLowerCase(), one], [many.toLowerCase(), one]]),
+);
+const unitFor = (unit, amount) => (PLURALS[unit] && amount > 1.001 ? PLURALS[unit] : unit);
 const fmtAmount = (amount, unit) => {
   if (amount === null || amount === undefined) return unit || "";
   if (unit === "g" && amount >= 1000) return `${fmtNumber(amount / 1000)} kg`;
   if (unit === "ml" && amount >= 1000) return `${fmtNumber(amount / 1000)} l`;
   if (unit === "g" || unit === "ml") return `${fmtNumber(amount)} ${unit}`;
-  return unit ? `${fmtKitchen(amount)} ${unit}` : fmtKitchen(amount);
+  return unit ? `${fmtKitchen(amount)} ${unitFor(unit, amount)}` : fmtKitchen(amount);
+};
+// In a recipe "1 Zucchini" reads better than "1 Stk. Zucchini".
+const fmtQty = (amount, unit) => {
+  if (amount === null || amount === undefined) return unit === "Stk." ? "" : unit || "";
+  return unit === "Stk." ? fmtKitchen(amount) : fmtAmount(amount, unit);
+};
+
+// Scaled amounts are rounded to what can be measured or counted: no 1⅓ eggs.
+const HALVES = new Set(["EL", "TL", "Bund", "Tasse", "Handvoll"]);
+// Half an onion is fine, half an egg or half a tortilla is not.
+const COUNTED_WHOLE = new Set(["Kühlregal", "Käse", "Brot und Backwaren", "Fleisch und Fisch", "Tiefkühl", "Konserven und Saucen"]);
+const roundTo = (value, step) => Math.max(step, Math.round(value / step) * step);
+const kitchenRound = (value, unit, section) => {
+  if (unit === "g" || unit === "ml") {
+    if (value < 10) return Math.max(1, Math.round(value));
+    if (value <= 50) return roundTo(value, 5);
+    if (value <= 250) return roundTo(value, 10);
+    if (value <= 1000) return roundTo(value, 25);
+    return roundTo(value, 50);
+  }
+  if (unit === "Stk." && !COUNTED_WHOLE.has(section)) return roundTo(value, value < 2 ? 0.25 : 0.5);
+  if (HALVES.has(unit)) return roundTo(value, 0.5);
+  if (unit === "Stk." || PLURALS[unit]) return roundTo(value, 1);
+  return roundTo(value, 0.5);
+};
+const scaled = (amount, factor, unit, section) => {
+  if (amount === null || amount === undefined) return null;
+  return factor === 1 ? amount : kitchenRound(amount * factor, unit, section);
+};
+
+const APPLIANCE_IDEAS = [
+  "Herd", "Backofen", "Mikrowelle", "Airfryer", "Reiskocher", "Wok", "Küchenmaschine", "Stabmixer",
+  "Standmixer", "Dampfgarer", "Schnellkochtopf", "Slow Cooker", "Sous-vide-Stab", "Kontaktgrill",
+  "Raclette", "Waffeleisen", "Toaster", "Pizzastein",
+];
+
+const LETTERS = "A-Za-zÄÖÜäöüß";
+// "1.000 g" is a thousand grams, "1,5 kg" one and a half kilos.
+const NUMBER = "(\\d{1,3}(?:\\.\\d{3})+(?!\\d)|\\d+(?:[.,]\\d+)?|[½¼¾⅓⅔])";
+const FRACTION_VALUES = { "½": 0.5, "¼": 0.25, "¾": 0.75, "⅓": 1 / 3, "⅔": 2 / 3 };
+const parseNumber = (text) =>
+  FRACTION_VALUES[text] ?? Number(/^\d{1,3}(\.\d{3})+$/.test(text) ? text.replaceAll(".", "") : text.replace(",", "."));
+// "150 g", "1–2 EL", "4 Eier": a number, maybe a range, then a unit or a word.
+const AMOUNT_RE = new RegExp(`${NUMBER}(?:\\s*[–-]\\s*${NUMBER})?(\\s*)([${LETTERS}]+\\.?)?`, "g");
+const UNIT_WORDS = {
+  g: "g", kg: "g", ml: "ml", l: "ml", el: "EL", tl: "TL", stk: "Stk.", "stk.": "Stk.", handvoll: "Handvoll",
+  ...SINGULARS,
+};
+const words = (text) => text.toLowerCase().split(/[^a-zäöüß]+/).filter((word) => word.length >= 3);
+const sameWord = (first, second) =>
+  first === second ||
+  (first.startsWith(second) && first.length - second.length <= 2) ||
+  (second.startsWith(first) && second.length - first.length <= 2);
+
+// Which ingredients a word in a step means: the same word first, else a compound like Kirschtomaten.
+const ingredientsFor = (word, ingredients) => {
+  const exact = ingredients.filter((item) => words(item.name).some((part) => sameWord(part, word)));
+  return exact.length ? exact : ingredients.filter((item) => word.length >= 4 && item.name.toLowerCase().includes(word));
+};
+
+const RATINGS = { 3: "Gerne wieder", 2: "War okay", 1: "Nie wieder" };
+const fmtEuro = (value) =>
+  value.toLocaleString("de-DE", { style: "currency", currency: "EUR" });
+const shortTitle = (title) => {
+  const head = title.split(/ mit | – | - |: /)[0].trim();
+  return head.length > 32 ? `${head.slice(0, 30).trim()}…` : head;
+};
+const nouns = (text) => (text.match(/[A-ZÄÖÜ][a-zäöüß]{2,}/g) ?? []).map((word) => word.toLowerCase());
+const ingredientLine = (item, factor) => ({
+  qty: fmtQty(scaled(item.amount, factor, item.unit, item.section), item.unit),
+  name: item.name,
+  size: item.size,
+});
+const renderParts = (parts) =>
+  parts.map((part) => (part.amount ? `<b class="q">${esc(part.amount)}</b>` : esc(part.text))).join("");
+
+// Splits a step into text and amounts, amounts scaled to the servings being cooked.
+const stepParts = (text, ingredients, factor) => {
+  const parts = [];
+  const quantified = new Set();
+  let last = 0;
+  for (const match of text.matchAll(AMOUNT_RE)) {
+    const [whole, first, second, space, found] = match;
+    if (match.index > 0 && new RegExp(`[${LETTERS}\\d]`).test(text[match.index - 1])) continue;
+    const word = found?.replace(/\.$/, "").toLowerCase();
+    let unit = found ? UNIT_WORDS[found.toLowerCase()] ?? UNIT_WORDS[word] : undefined;
+    let section;
+    let noun = "";
+    if (!unit && word) {
+      // "4 Eier": a counted ingredient instead of a unit.
+      const [item] = ingredientsFor(word, ingredients);
+      if (item?.unit !== "Stk.") continue;
+      unit = "Stk.";
+      section = item.section;
+      noun = found;
+      ingredientsFor(word, ingredients).forEach((hit) => quantified.add(hit));
+    }
+    if (!unit) continue;
+    // The ingredient named right after the amount is the one it is for.
+    const after = text.slice(match.index + whole.length, match.index + whole.length + 30);
+    for (const next of words(after).slice(0, 2)) {
+      ingredientsFor(next, ingredients).forEach((hit) => {
+        quantified.add(hit);
+        section ??= hit.section;
+      });
+    }
+    const toBase = word === "kg" || word === "l" ? 1000 : 1;
+    const value = (number) => scaled(parseNumber(number) * toBase, factor, unit, section);
+    const high = value(second ?? first);
+    let label = noun ? `${fmtKitchen(high)}${space}${noun}` : fmtAmount(high, unit);
+    if (second) {
+      // Both ends in the unit of the upper one: "800 g–1,2 kg" would read oddly.
+      const low = value(first);
+      const big = (unit === "g" || unit === "ml") && high >= 1000;
+      label = `${big ? fmtNumber(low / 1000) : fmtQty(low, unit).split(" ")[0]}–${label}`;
+    }
+    parts.push({ text: text.slice(last, match.index) }, { amount: label });
+    last = match.index + whole.length;
+  }
+  parts.push({ text: text.slice(last) });
+  return { parts, quantified };
 };
 const stepSize = (amount, unit) => {
   if (unit === "g" || unit === "ml") return amount > 200 ? 50 : 10;
@@ -227,7 +359,7 @@ ul { list-style: none; }
 
 .expiring { background: var(--tomato); color: #fff; border-radius: 18px; padding: 16px 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px; font-size: 18px; font-weight: 600; }
 .expiring strong { font-family: "Bricolage Grotesque", sans-serif; font-size: 24px; font-weight: 700; }
-.places { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; flex: 1; }
+.places { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; align-content: start; flex: 1; }
 .place { background: var(--surface); border-radius: 18px; padding: 20px 22px; }
 .place h2 { margin-bottom: 8px; font-size: 28px; font-weight: 700; }
 .stock { width: 100%; min-height: 48px; padding: 8px 0; display: flex; justify-content: space-between; gap: 12px; text-align: left; font-size: 18px; border-bottom: 1px solid var(--line); }
@@ -331,6 +463,41 @@ button:active:not(:disabled) { transform: scale(0.98); }
 .recipe .state.soon { color: var(--tomato-text); }
 .section-title { margin-top: 4px; font-size: 14px; font-weight: 700; color: var(--muted); }
 .need .state.maybe { color: var(--tomato-text); }
+.step > div { width: 100%; }
+.cook .q { color: var(--mustard); font-weight: 800; }
+.steps .q, .need b { font-weight: 700; }
+.uses { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; font-family: "Instrument Sans", sans-serif; font-size: 21px; line-height: 1.2; letter-spacing: 0; font-weight: 600; }
+.uses li { padding: 9px 15px; border-radius: 12px; background: #33423a; }
+.uses b { color: var(--mustard); }
+.gear-on { display: inline-block; margin-bottom: 14px; padding: 7px 16px; border-radius: 99px; background: var(--mustard); color: #16201b; font-family: "Instrument Sans", sans-serif; font-size: 18px; line-height: 1.2; letter-spacing: 0; font-weight: 700; }
+.ingredients small { color: #c9d0cb; font-size: 14px; }
+.need small { color: var(--muted); font-size: 14px; }
+.step-gear { display: inline-block; padding: 1px 9px; border-radius: 99px; background: var(--offer-bg); color: var(--offer-ink); font-size: 14px; font-weight: 700; }
+.lacking { color: var(--tomato-text); font-weight: 700; }
+.kitchen-list li { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); }
+.kitchen-list .open { flex: 1; min-width: 0; min-height: 56px; padding: 6px 0; text-align: left; }
+.kitchen-list .open b { display: block; font-size: 18px; }
+.kitchen-list .open span { display: block; font-size: 14px; color: var(--muted); }
+.kitchen-list .remove { width: 44px; height: 44px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+.ideas { display: flex; flex-wrap: wrap; gap: 8px; }
+.ideas button { min-height: 40px; padding: 0 14px; border-radius: 99px; background: var(--line); font-size: 15px; font-weight: 600; }
+.kitchen-form { display: flex; flex-direction: column; gap: 10px; }
+.rating { display: inline-block; margin-right: 8px; padding: 2px 9px; border-radius: 99px; background: var(--line); color: var(--ink); font-size: 13px; font-weight: 700; }
+.rating.r3 { background: var(--offer-bg); color: var(--offer-ink); }
+.rating.r1 { background: var(--tomato); color: #fff; }
+.place.reserved { margin-top: 0; }
+.place.reserved small { color: var(--muted); font-size: 14px; }
+.history li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 15px; }
+.history .when { color: var(--muted); }
+.history .comment { flex-basis: 100%; font-size: 16px; }
+.dialog .delete { align-self: center; min-height: 44px; padding: 0 12px; color: var(--tomato-text); font-size: 15px; font-weight: 700; }
+.item .amt { margin-left: 4px; font-weight: 700; color: var(--basil); white-space: nowrap; }
+.item.done .amt { color: var(--muted); }
+.item .detail.later { color: var(--tomato-text); font-weight: 600; }
+.item .price { flex-shrink: 0; font-size: 15px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+.costs { font-size: 17px; color: var(--muted); }
+.costs strong { color: var(--ink); font-size: 20px; }
+@media (max-width: 640px) { .kitchen-form .fields { flex-direction: column; } }
 
 @media (max-width: 640px) {
   .app.focus .rail { display: none; }
@@ -374,6 +541,7 @@ button:active:not(:disabled) { transform: scale(0.98); }
   .page header.row { gap: 10px; }
   .page header.row > div { flex: 1 0 100%; }
   .cta, .ghost { flex: 1 1 0; min-height: 54px; padding: 0 12px; font-size: 16px; border-radius: 14px; }
+  .page header.row > button { flex: 1 1 calc(50% - 5px); }
   .tabs { max-width: none; }
   .groups { columns: auto; }
   .list { border-radius: 14px; }
@@ -408,6 +576,9 @@ button:active:not(:disabled) { transform: scale(0.98); }
   .timer button { min-height: 52px; padding: 0 18px; font-size: 17px; }
   .pair { gap: 10px; }
   .pair button { min-height: 68px; font-size: 19px; border-radius: 16px; }
+  .uses { font-size: 17px; margin-bottom: 14px; gap: 6px; }
+  .uses li { padding: 7px 11px; }
+  .gear-on { font-size: 15px; margin-bottom: 10px; }
   .rate h2 { font-size: 42px; }
   .rate button { min-height: 68px; font-size: 19px; }
 
@@ -456,6 +627,7 @@ class KuechenplanPanel extends HTMLElement {
     this._audit = null;
     this._edit = null;
     this._recipe = null;
+    this._kitchen = false;
     this._recipeQuery = "";
     this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
     this.shadowRoot.addEventListener("touchstart", (event) => this._onTouchStart(event), { passive: true });
@@ -620,6 +792,7 @@ class KuechenplanPanel extends HTMLElement {
       </div>
       ${this._edit ? this._renderEdit() : ""}
       ${this._recipe ? this._renderRecipeSheet() : ""}
+      ${this._kitchen ? this._renderKitchen() : ""}
       ${this._toastText ? `<div class="toast" role="alert">${esc(this._toastText)}</div>` : ""}`;
 
     // A live update must not eat what someone is typing.
@@ -884,9 +1057,10 @@ class KuechenplanPanel extends HTMLElement {
     const cook = this._cook;
     const factor = cook.servings / recipe.servings;
     const ingredients = recipe.ingredients
-      .map(
-        (item) => `<li><span class="amount">${esc(fmtAmount(item.amount === null ? null : item.amount * factor, item.unit))}</span><span>${esc(item.name)}</span></li>`,
-      )
+      .map((item) => {
+        const line = ingredientLine(item, factor);
+        return `<li><span class="amount">${esc(line.qty)}</span><span>${esc(line.name)}${line.size ? ` <small>${esc(line.size)}</small>` : ""}</span></li>`;
+      })
       .join("");
     const tab = cook.rating ? "steps" : cook.tab || "steps";
     return `<div class="cook" data-tab="${tab}">
@@ -936,14 +1110,49 @@ class KuechenplanPanel extends HTMLElement {
       timer = `<div class="timer"><span class="time">${step.minutes}:00</span>
         <button type="button" data-action="timer-start" data-value="${step.minutes}">Timer starten</button></div>`;
     }
+    const view = this._stepView(recipe, step, cook.servings / recipe.servings);
+    const gear = view.appliance
+      ? `<p class="gear-on">${esc([view.appliance.name, view.appliance.setting].filter(Boolean).join(" · "))}</p>`
+      : "";
+    const uses = view.uses.length
+      ? `<ul class="uses" aria-label="Kommt jetzt rein">${view.uses
+          .map((use) => `<li>${use.qty ? `<b>${esc(use.qty)}</b> ` : ""}${esc(use.name)}</li>`)
+          .join("")}</ul>`
+      : "";
     return `<div class="progress"><span>Schritt ${index + 1} von ${steps.length}</span>
         <div class="dots" aria-hidden="true">${dots}</div></div>
-      <p class="step">${esc(step.text)}</p>
+      <div class="step"><div>${gear}${uses}<p>${renderParts(view.parts)}</p></div></div>
       ${timer}
       <div class="pair">
         <button type="button" class="quiet" data-action="step" data-value="-1" ${index === 0 ? "disabled" : ""}>Zurück</button>
         <button type="button" class="loud" data-action="${last ? "cook-finish" : "step"}" data-value="1">${last ? "Fertig gekocht" : "Weiter"}</button>
       </div>`;
+  }
+
+  _stepView(recipe, step, factor) {
+    const { parts, quantified } = stepParts(step.text, recipe.ingredients, factor);
+    let uses;
+    if (step.uses) {
+      uses = step.uses
+        .map((use) => {
+          const item = recipe.ingredients.find((entry) => entry.name === use.name);
+          return item && ingredientLine({ ...item, amount: use.amount ?? item.amount }, factor);
+        })
+        .filter(Boolean);
+    } else {
+      // Older recipes do not say what goes in, the nouns of the step tell.
+      const named = new Set(nouns(step.text).flatMap((word) => ingredientsFor(word, recipe.ingredients)));
+      uses = recipe.ingredients
+        .filter((item) => named.has(item) && !quantified.has(item) && item.amount !== null)
+        .map((item) => ingredientLine(item, factor));
+    }
+    let appliance = step.appliance ? { name: step.appliance, setting: step.setting } : null;
+    if (!appliance) {
+      const text = step.text.toLowerCase();
+      const hit = this._data.appliances.find((item) => text.includes(item.name.toLowerCase()));
+      if (hit) appliance = { name: hit.name };
+    }
+    return { parts, uses, appliance };
   }
 
   _renderRating() {
@@ -1027,8 +1236,14 @@ class KuechenplanPanel extends HTMLElement {
   // --- Shopping ---
 
   _renderShopping() {
-    const { stores, shopping } = this._data;
+    const { stores, shopping, shopping_estimates: estimates = {} } = this._data;
     if (!stores.some((store) => store.id === this._store)) this._store = stores[0]?.id;
+    const estimate = estimates[this._store];
+    let costs = "";
+    if (estimate?.total !== null && estimate?.total !== undefined) {
+      const known = estimate.priced === estimate.open ? "" : `, Preise für ${estimate.priced} von ${estimate.open} Artikeln bekannt`;
+      costs = `<p class="costs">Ungefähr <strong>${esc(fmtEuro(estimate.total))}</strong>${esc(known)}</p>`;
+    }
     const tabs = stores
       .map((store) => {
         const open = shopping.filter((item) => item.store === store.id && !item.done).length;
@@ -1058,6 +1273,7 @@ class KuechenplanPanel extends HTMLElement {
     return `<div class="page">
       <h1 class="display">Einkauf</h1>
       <div class="tabs" role="group" aria-label="Laden">${tabs}</div>
+      ${costs}
       ${
         this._data.adhoc.length
           ? `<div class="adhocbar">${this._data.adhoc
@@ -1077,18 +1293,34 @@ class KuechenplanPanel extends HTMLElement {
   }
 
   _renderShoppingItem(item) {
+    const { today } = this._data;
+    // "Mo Reispfanne · Do Wraps": which meal needs it, without the long recipe names.
+    const meals = [];
+    for (const use of item.uses ?? []) {
+      const when = use.date === today ? "heute" : dayShort(use.date);
+      const label = `${when} ${shortTitle(use.title)}`;
+      if (!meals.includes(label)) meals.push(label);
+    }
+    const stored = { Kühlschrank: "im Kühlschrank", Tiefkühler: "im Tiefkühler", Vorrat: "im Vorrat" };
     const detail = [
-      fmtAmount(item.amount, item.unit),
-      item.for.join(", "),
-      item.from_stock ? `${fmtAmount(item.from_stock, item.unit)} schon da` : null,
-      item.maybe_home ? "Vielleicht noch zu Hause" : null,
+      meals.length ? meals.join(" · ") : item.for.map(shortTitle).join(" · "),
+      item.done || !item.need_text ? null : `braucht ${item.need_text}`,
+      item.done || !item.leftover_text ? null : `${item.leftover_text} bleiben für später`,
+      item.from_stock && !item.done ? `${fmtAmount(item.from_stock, item.unit)} schon da` : null,
+      item.maybe_home && !item.done ? "Vielleicht noch zu Hause" : null,
+      item.done && item.stored ? `${item.stored.amount} Rest liegt ${stored[item.stored.location] ?? "zu Hause"}` : null,
     ]
       .filter(Boolean)
       .join(" · ");
+    const price = item.price !== null && item.price !== undefined && !item.done ? fmtEuro(item.price) : "";
+    const later = (item.later ?? [])
+      .map((part) => `+ ${part.amount} erst am ${weekdayName(part.buy_on)} frisch`)
+      .join(" · ");
     return `<li><button type="button" class="item ${item.done ? "done" : ""}" data-action="tick" data-value="${esc(item.id)}" aria-pressed="${item.done}">
       <span class="box">${item.done ? icon(ICONS.check, 18) : ""}</span>
-      <span class="body"><span class="name">${esc(item.name)}</span>${detail ? `<span class="detail">${esc(detail)}</span>` : ""}</span>
+      <span class="body"><span class="name">${esc(item.name)}${item.amount_text ? ` <span class="amt">${esc(item.amount_text)}</span>` : ""}</span>${detail ? `<span class="detail">${esc(detail)}</span>` : ""}${later ? `<span class="detail later">${esc(later)}</span>` : ""}</span>
       ${item.offer ? `<span class="chip">${esc(item.offer)}</span>` : ""}
+      ${price ? `<span class="price">${esc(price)}</span>` : ""}
     </button></li>`;
   }
 
@@ -1106,10 +1338,13 @@ class KuechenplanPanel extends HTMLElement {
     const meta = (recipe) =>
       [
         `${recipe.minutes} Min.`,
+        recipe.times_cooked ? `${recipe.times_cooked}× gekocht` : null,
         recipe.last_cooked
           ? `zuletzt vor ${Math.max(0, -daysUntil(recipe.last_cooked, today))} Tagen`
           : "noch nie gekocht",
-      ].join(" · ");
+      ]
+        .filter(Boolean)
+        .join(" · ");
     const hasStock = this._data.inventory.length > 0;
     const card = (recipe) => {
       let state = "";
@@ -1117,13 +1352,19 @@ class KuechenplanPanel extends HTMLElement {
         if (recipe.uses_expiring.length) {
           state = `<span class="state soon">Verbraucht ${esc(recipe.uses_expiring.join(", "))}</span>`;
         }
-        state += recipe.missing.length
-          ? `<span class="state">Fehlt: ${esc(recipe.missing.join(", "))}</span>`
+        // Names only, the amounts are in the recipe.
+        const names = recipe.missing_names ?? recipe.missing;
+        const shown = names.length > 3 ? `${names.slice(0, 3).join(", ")} und ${names.length - 3} weitere` : names.join(", ");
+        state += names.length
+          ? `<span class="state">Fehlt: ${esc(shown)}</span>`
           : '<span class="state ready">Alles da</span>';
       }
+      const rating = RATINGS[recipe.last_rating]
+        ? `<span class="rating r${recipe.last_rating}">${esc(RATINGS[recipe.last_rating])}</span>`
+        : "";
       return `<button type="button" class="recipe" data-action="recipe-open" data-value="${esc(recipe.id)}">
         <span class="name display">${esc(recipe.name)}</span>
-        <span class="meta">${esc(meta(recipe))}</span>${state}</button>`;
+        <span class="meta">${rating}${esc(meta(recipe))}</span>${state}</button>`;
     };
     const rank = (first, second) =>
       first.missing.length - second.missing.length ||
@@ -1131,6 +1372,8 @@ class KuechenplanPanel extends HTMLElement {
       first.name.localeCompare(second.name, "de");
     const grid = (items) => `<div class="recipes">${items.map(card).join("")}</div>`;
     const onlyNow = this._recipeFilter === "now";
+    const favourites = this._recipeFilter === "fav";
+    const loved = hits.filter((recipe) => recipe.last_rating === 3);
     const ready = hits.filter((recipe) => !recipe.missing.length);
     const close = hits.filter((recipe) => recipe.missing.length && recipe.missing.length <= 2);
     let list;
@@ -1143,16 +1386,25 @@ class KuechenplanPanel extends HTMLElement {
           ? `${ready.length ? `<h2 class="section-title">Geht sofort</h2>${grid(ready.sort(rank))}` : ""}
              ${close.length ? `<h2 class="section-title">Fehlt nur wenig</h2>${grid(close.sort(rank))}` : ""}`
           : '<p class="empty">Dazu passt gerade kein Rezept. Frag Claude: „Was kann ich aus dem kochen, was da ist?“ Dann kommen auch neue Ideen.</p>';
+    } else if (favourites) {
+      list = loved.length
+        ? grid(loved.sort((first, second) => (second.times_cooked ?? 0) - (first.times_cooked ?? 0)))
+        : '<p class="empty">Noch nichts mit „Gerne wieder“ bewertet. Nach dem Kochen fragt die App, wie es war.</p>';
     } else if (hits.length) {
       list = grid(hasStock ? hits.sort(rank) : hits);
     } else {
       list = `<p class="empty">${recipes.length ? "Dazu gibt es kein Rezept." : "Noch keine Rezepte. Sag Claude zum Beispiel: „Speicher unser Rezept für Flammkuchen.“"}</p>`;
     }
+    const gear = this._data.appliances.length;
     return `<div class="page">
-      <h1 class="display">Worauf habt ihr Lust?</h1>
+      <header class="row">
+        <div><h1 class="display">Worauf habt ihr Lust?</h1></div>
+        <button type="button" class="ghost" data-action="kitchen-open">${gear ? `Küchengeräte · ${gear}` : "Küchengeräte eintragen"}</button>
+      </header>
       <div class="tabs" role="group" aria-label="Auswahl">
         <button type="button" data-action="recipe-filter" data-value="now" aria-pressed="${onlyNow}">Was geht jetzt?</button>
-        <button type="button" data-action="recipe-filter" data-value="all" aria-pressed="${!onlyNow}">Alle · ${recipes.length}</button>
+        <button type="button" data-action="recipe-filter" data-value="fav" aria-pressed="${favourites}">Lieblinge</button>
+        <button type="button" data-action="recipe-filter" data-value="all" aria-pressed="${!onlyNow && !favourites}">Alle · ${recipes.length}</button>
       </div>
       <label class="sr" for="suche">Rezept suchen</label>
       <input class="search" id="suche" name="recipe-search" placeholder="Rezept oder Zutat suchen…" autocomplete="off">
@@ -1186,7 +1438,8 @@ class KuechenplanPanel extends HTMLElement {
         missing += 1;
         if (stock.have > 0) state = `${fmtAmount(stock.have, item.unit)} da`;
       }
-      return `<li class="need"><span>${esc(fmtAmount(amount, item.unit))} ${esc(item.name)}</span>
+      const line = ingredientLine(item, factor);
+      return `<li class="need"><span>${line.qty ? `<b>${esc(line.qty)}</b> ` : ""}${esc(line.name)}${line.size ? ` <small>${esc(line.size)}</small>` : ""}</span>
         <span class="state ${style}">${esc(state)}</span></li>`;
     });
     const { date, adhocId } = this._recipe;
@@ -1207,14 +1460,37 @@ class KuechenplanPanel extends HTMLElement {
       .filter(Boolean)
       .join(" · ");
     const steps = recipe.steps
-      .map(
-        (step) => `<li>${esc(step.text)}${step.minutes ? ` <span class="step-time">${esc(step.minutes)} Min.</span>` : ""}</li>`,
-      )
+      .map((step) => {
+        const view = this._stepView(recipe, step, factor);
+        const gear = view.appliance
+          ? `<span class="step-gear">${esc([view.appliance.name, view.appliance.setting].filter(Boolean).join(" · "))}</span> `
+          : "";
+        return `<li>${gear}${renderParts(view.parts)}${step.minutes ? ` <span class="step-time">${esc(step.minutes)} Min.</span>` : ""}</li>`;
+      })
       .join("");
+    const history = recipe.history?.length
+      ? `<h3>So kam es an</h3><ul class="history">${recipe.history
+          .map(
+            (entry) => `<li><span class="rating r${entry.rating ?? 0}">${esc(RATINGS[entry.rating] ?? "Ohne Bewertung")}</span>
+              <span class="when">${esc(dayLong(entry.date))}</span>${entry.comment ? `<span class="comment">„${esc(entry.comment)}“</span>` : ""}</li>`,
+          )
+          .join("")}</ul>`
+      : recipe.times_cooked
+        ? `<p class="note">${recipe.times_cooked}× gekocht, noch ohne Bewertung.</p>`
+        : "";
+    const have = new Set(this._data.appliances.map((item) => item.name.toLowerCase()));
+    const gear = (recipe.appliances ?? [])
+      .map((name) =>
+        !this._data.appliances.length || have.has(name.toLowerCase())
+          ? esc(name)
+          : `<span class="lacking">${esc(name)} (habt ihr nicht)</span>`,
+      )
+      .join(", ");
     return `<div class="sheet"><div class="dialog" role="dialog" aria-modal="true" aria-label="${esc(recipe.name)}">
       <h2 class="display">${esc(recipe.name)}</h2>
       <p class="note">${esc(when)}</p>
       ${recipe.summary ? `<p class="note">${esc(recipe.summary)}</p>` : ""}
+      ${gear ? `<p class="note">Geräte: ${gear}</p>` : ""}
       <div class="stepper"><span>${servings} ${servings === 1 ? "Portion" : "Portionen"}</span>
         <div>
           <button type="button" data-action="recipe-servings" data-value="-1" aria-label="Weniger Portionen">−</button>
@@ -1224,10 +1500,53 @@ class KuechenplanPanel extends HTMLElement {
       <h3>Zutaten</h3>
       <ul>${rows.join("")}</ul>
       ${steps ? `<h3>So geht’s</h3><ol class="steps">${steps}</ol>` : ""}
+      ${history}
+      ${
+        date || adhocId
+          ? ""
+          : `<button type="button" class="delete" data-action="recipe-delete">${this._recipe.confirmDelete ? "Wirklich löschen? Nochmal tippen" : "Rezept löschen"}</button>`
+      }
       <div class="actions">
         ${buttons}
         <button type="button" data-action="recipe-close">Schließen</button>
       </div>
+    </div></div>`;
+  }
+
+  _renderKitchen() {
+    const { appliances } = this._data;
+    const have = new Set(appliances.map((item) => item.name.toLowerCase()));
+    const ideas = APPLIANCE_IDEAS.filter((name) => !have.has(name.toLowerCase()));
+    const list = appliances.length
+      ? `<ul class="kitchen-list">${appliances
+          .map(
+            (item, index) => `<li>
+              <button type="button" class="open" data-action="appliance-edit" data-value="${index}">
+                <b>${esc(item.name)}</b>${item.note ? `<span>${esc(item.note)}</span>` : ""}</button>
+              <button type="button" class="remove" data-action="appliance-remove" data-value="${index}" aria-label="${esc(item.name)} entfernen">${icon(ICONS.close, 20)}</button>
+            </li>`,
+          )
+          .join("")}</ul>`
+      : '<p class="note">Noch nichts eingetragen.</p>';
+    return `<div class="sheet"><div class="dialog" role="dialog" aria-modal="true" aria-label="Küchengeräte">
+      <h2 class="display">Eure Küche</h2>
+      <p class="note">Claude plant nur mit dem, was hier steht, und schreibt Temperatur oder Stufe direkt in den Kochschritt.</p>
+      ${list}
+      <form class="kitchen-form" data-form="save-appliance">
+        <div class="fields">
+          <label class="field">Gerät<input name="appliance-name" required autocomplete="off" maxlength="60" placeholder="z. B. Herd"></label>
+          <label class="field">Hinweis für Claude<input name="appliance-note" autocomplete="off" maxlength="200" placeholder="Induktion, Stufen 1–9"></label>
+        </div>
+        <button type="submit" class="cta">Eintragen</button>
+      </form>
+      ${
+        ideas.length
+          ? `<h3>Oder antippen</h3><div class="ideas">${ideas
+              .map((name) => `<button type="button" data-action="appliance-add" data-value="${esc(name)}">+ ${esc(name)}</button>`)
+              .join("")}</div>`
+          : ""
+      }
+      <div class="actions"><button type="button" data-action="kitchen-close">Fertig</button></div>
     </div></div>`;
   }
 
@@ -1253,6 +1572,18 @@ class KuechenplanPanel extends HTMLElement {
           }</section>`;
       })
       .join("");
+    const bought = this._data.shopping.filter((item) => item.done && item.source !== "manual" && item.uses?.length);
+    const planned = bought.length
+      ? `<section class="place reserved"><h2 class="display">Schon für den Plan gekauft</h2>
+          <p class="none">Zählt nicht zum Vorrat, das wird für diese Gerichte gebraucht.</p>
+          <ul>${bought
+            .map(
+              (item) => `<li class="stock"><span class="what">${esc(item.name)} <small>${esc(
+                [...new Set(item.uses.map((use) => dayShort(use.date)))].join(", "),
+              )}</small></span><span class="qty">${esc(item.need_text || item.amount_text)}</span></li>`,
+            )
+            .join("")}</ul></section>`
+      : "";
     const auditText =
       audit.days_since === null
         ? "Noch keine Inventur gemacht"
@@ -1272,6 +1603,7 @@ class KuechenplanPanel extends HTMLElement {
           : ""
       }
       <div class="places">${places}</div>
+      ${planned}
     </div>`;
   }
 
@@ -1393,6 +1725,7 @@ class KuechenplanPanel extends HTMLElement {
 
   _closeSheets() {
     this._recipe = null;
+    this._kitchen = false;
     this._edit = null;
     this._render();
   }
@@ -1520,6 +1853,19 @@ class KuechenplanPanel extends HTMLElement {
     const recipe = this._data.recipes.find((item) => item.id === id);
     if (recipe) {
       this._recipe = { id, servings: recipe.servings };
+      this._render();
+    }
+  }
+
+  async _on_recipe_delete() {
+    if (!this._recipe.confirmDelete) {
+      this._recipe.confirmDelete = true;
+      this._render();
+      return;
+    }
+    const { id } = this._recipe;
+    if (await this._call("delete_recipe", { recipe_id: id })) {
+      this._recipe = null;
       this._render();
     }
   }
@@ -1656,6 +2002,39 @@ class KuechenplanPanel extends HTMLElement {
     this._render();
   }
 
+  _on_kitchen_open() {
+    this._kitchen = true;
+    this._render();
+  }
+
+  _on_kitchen_close() {
+    this._kitchen = false;
+    this._render();
+  }
+
+  _saveAppliances(appliances) {
+    return this._call("set_appliances", {
+      appliances: appliances.map(({ name, note }) => ({ name, note: note || null })),
+    });
+  }
+
+  _on_appliance_add(name) {
+    this._saveAppliances([...this._data.appliances, { name, note: "" }]);
+  }
+
+  _on_appliance_remove(index) {
+    this._saveAppliances(this._data.appliances.filter((_, position) => position !== Number(index)));
+  }
+
+  _on_appliance_edit(index) {
+    const item = this._data.appliances[Number(index)];
+    const form = this._root.querySelector('[data-form="save-appliance"]');
+    if (!item || !form) return;
+    form.elements["appliance-name"].value = item.name;
+    form.elements["appliance-note"].value = item.note;
+    form.elements["appliance-note"].focus();
+  }
+
   _on_audit_start() {
     const order = this._data.locations;
     const items = [...this._data.inventory].sort(
@@ -1723,6 +2102,19 @@ class KuechenplanPanel extends HTMLElement {
           items: [{ name: fields["shopping-name"].trim(), store: this._store }],
         });
         break;
+      case "save-appliance": {
+        const name = fields["appliance-name"].trim();
+        const note = fields["appliance-note"].trim();
+        if (!name) break;
+        // Saving under an existing name changes that entry in place.
+        const appliances = [...this._data.appliances];
+        const index = appliances.findIndex((item) => item.name.toLowerCase() === name.toLowerCase());
+        if (index >= 0) appliances[index] = { name, note };
+        else appliances.push({ name, note });
+        form.reset();
+        await this._saveAppliances(appliances);
+        break;
+      }
       case "audit-add":
         form.reset();
         await this._call("update_inventory", {

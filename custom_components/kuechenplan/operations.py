@@ -30,9 +30,41 @@ INGREDIENT = p.Schema(
         p.Optional(
             "amount", description="Amount for the recipe's servings, null for 'etwas'"
         ): AMOUNT,
-        p.Optional("unit", description="For example g, kg, ml, l, Stk., EL, Bund"): p.Any(
-            str, None
+        p.Optional(
+            "unit",
+            description="The unit people use at home for this ingredient: Stk. for "
+            "vegetables and fruit (amount 0.25, 0.5, 1), g for meat, pasta, rice, "
+            "cheese and flour, ml for liquids only, EL/TL/Prise for small amounts, "
+            "Zehe, Dose, Becher, Bund, Packung where that is how it comes. Never ml "
+            "for dry goods",
+        ): p.Any(str, None),
+        p.Optional(
+            "pack",
+            description="How it is sold, so the list says '2 × 400 g' and what is left "
+            "over goes into the inventory. Price per pack in euros, only if known "
+            "from the store",
+        ): p.Any(
+            None,
+            p.Schema(
+                {
+                    p.Required("amount"): p.All(p.Any(int, float), p.Range(min=0.001)),
+                    p.Optional("unit", description="Defaults to the ingredient's"): p.Any(
+                        str, None
+                    ),
+                    p.Optional("price"): p.Any(
+                        None, p.All(p.Any(int, float), p.Range(min=0))
+                    ),
+                    p.Optional("label", description="For example 'Packung', 'Bund'"): p.Any(
+                        None, p.All(str, p.Length(max=30))
+                    ),
+                }
+            ),
         ),
+        p.Optional(
+            "size",
+            description="For counted things, how big one is in words: 'klein', "
+            "'mittelgroß', 'groß'. No grams",
+        ): p.Any(p.All(str, p.Length(max=60)), None),
         p.Optional("store", description="Store ID where this is bought"): p.Any(
             str, None
         ),
@@ -53,10 +85,38 @@ INGREDIENT = p.Schema(
 )
 STEP = p.Schema(
     {
-        p.Required("text"): p.All(str, p.Length(min=1, max=1000)),
+        p.Required(
+            "text",
+            description="Amounts in the text, like '150 g Frischkäse', are scaled "
+            "when cooking more or fewer servings",
+        ): p.All(str, p.Length(min=1, max=1000)),
         p.Optional("minutes", description="Offers a timer for this step"): p.All(
             int, p.Range(min=1, max=600)
         ),
+        p.Optional(
+            "uses",
+            description="Ingredients that go in during this step, shown with their "
+            "amount above the text so nobody has to look them up",
+        ): [
+            p.Schema(
+                {
+                    p.Required("name", description="As in the ingredients"): str,
+                    p.Optional(
+                        "amount",
+                        description="Only if just part of the ingredient is used "
+                        "here, in the ingredient's unit",
+                    ): AMOUNT,
+                }
+            )
+        ],
+        p.Optional(
+            "appliance", description="Name from the household's appliances"
+        ): p.All(str, p.Length(min=1, max=60)),
+        p.Optional(
+            "setting",
+            description="How to set the appliance, like '190 °C', 'Umluft 220 °C' "
+            "or 'Stufe 7 von 9'",
+        ): p.All(str, p.Length(max=60)),
     }
 )
 RECIPE = p.Schema(
@@ -72,6 +132,11 @@ RECIPE = p.Schema(
         p.Required("steps"): [STEP],
         p.Optional("tags"): [str],
         p.Optional("rice", description="Needs the rice cooker"): bool,
+        p.Optional(
+            "appliances",
+            description="Appliances the recipe needs beyond those named in steps, "
+            "only ones the household has",
+        ): [str],
         p.Optional("source", description="Where the recipe comes from"): p.Any(
             str, None
         ),
@@ -187,7 +252,8 @@ def _get_shopping(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectTy
             for item in store.shopping
             if args.get("store") in (None, item["store"])
             and (args.get("include_done", False) or not item["done"])
-        ]
+        ],
+        "estimates": store.shopping_estimates(),
     }
 
 
@@ -203,12 +269,36 @@ def _what_can_i_cook(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjec
     return store.what_can_i_cook(args.get("max_missing", 3), args.get("servings"))
 
 
+def _with_appliance_check(
+    store: KuechenplanStore, result: dict[str, Any], recipe_ids: list[str]
+) -> JsonObjectType:
+    """Point out appliances a recipe needs that the household does not have."""
+    if missing := store.missing_appliances(recipe_ids):
+        result["missing_appliances"] = missing
+        result["hint"] = (
+            "The household does not list these appliances. Change the recipe, or "
+            "ask whether the list in set_appliances is incomplete."
+        )
+    return result
+
+
+def _planned_recipes(store: KuechenplanStore, days: list[dict[str, Any]]) -> list[str]:
+    return [
+        day["recipe_id"]
+        for entry in days
+        if (day := store.days.get(parse_date(entry["date"]).isoformat()))
+        and day.get("recipe_id")
+    ]
+
+
 def _apply_week_plan(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
-    return store.async_apply_plan(args["days"], args.get("replace", True))
+    result = store.async_apply_plan(args["days"], args.get("replace", True))
+    return _with_appliance_check(store, result, _planned_recipes(store, args["days"]))
 
 
 def _set_day(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
-    return store.async_apply_plan([args], replace=False)
+    result = store.async_apply_plan([args], replace=False)
+    return _with_appliance_check(store, result, _planned_recipes(store, [args]))
 
 
 def _clear_day(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
@@ -238,7 +328,7 @@ def _add_adhoc(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
         args.get("servings"),
         args.get("shop", True),
     )
-    return {
+    result = {
         "id": meal["id"],
         "title": meal["title"],
         "servings": meal["servings"],
@@ -248,6 +338,7 @@ def _add_adhoc(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
             if meal["title"] in item["for"] and not item["done"]
         ],
     }
+    return _with_appliance_check(store, result, [meal["recipe_id"]])
 
 
 def _remove_adhoc(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
@@ -261,8 +352,14 @@ def _cook_adhoc(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType
     )
 
 
+def _delete_recipe(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
+    store.async_delete_recipe(args["recipe_id"])
+    return {"success": True}
+
+
 def _upsert_recipe(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
-    return {"recipe_id": store.async_upsert_recipe(args)}
+    recipe_id = store.async_upsert_recipe(args)
+    return _with_appliance_check(store, {"recipe_id": recipe_id}, [recipe_id])
 
 
 def _add_shopping(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
@@ -305,13 +402,18 @@ def _set_preferences(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjec
     return {"success": True}
 
 
+def _set_appliances(store: KuechenplanStore, args: dict[str, Any]) -> JsonObjectType:
+    store.async_set_appliances(args["appliances"])
+    return {"appliances": store.appliances}
+
+
 OPERATIONS: dict[str, Operation] = {
     operation.name: operation
     for operation in (
         Operation(
             "get_planning_context",
-            "Start here before planning. Returns date, preferences, stores and "
-            "aisles, upcoming plan, recent meals with ratings, known recipes, "
+            "Start here before planning. Returns date, preferences, kitchen "
+            "appliances, stores and aisles, upcoming plan, recent meals with ratings, known recipes, "
             "inventory with what expires soon, and open shopping items.",
             p.Schema({}),
             lambda store, _: store.planning_context(),
@@ -481,6 +583,13 @@ OPERATIONS: dict[str, Operation] = {
             _upsert_recipe,
         ),
         Operation(
+            "delete_recipe",
+            "Delete a stored recipe the household does not want anymore. Past meals "
+            "keep its name. Fails while it is still planned. Ask before deleting.",
+            p.Schema({p.Required("recipe_id"): str}),
+            _delete_recipe,
+        ),
+        Operation(
             "add_shopping_items",
             "Add items that do not come from a recipe.",
             p.Schema(
@@ -552,6 +661,34 @@ OPERATIONS: dict[str, Operation] = {
             "allergies, portion sizes, weekly rhythm. Read them first, this overwrites.",
             p.Schema({p.Required("text"): p.All(str, p.Length(max=4000))}),
             _set_preferences,
+        ),
+        Operation(
+            "set_appliances",
+            "Replace the household's kitchen appliances. Recipes should only need "
+            "these, and steps can name one with its setting. Notes hold what helps "
+            "when writing steps, like 'Induktion, Stufen 1–9' or '5,5 l Korb, "
+            "reicht für 2 Portionen'. Read get_planning_context first, this "
+            "overwrites.",
+            p.Schema(
+                {
+                    p.Required("appliances"): p.All(
+                        [
+                            p.Schema(
+                                {
+                                    p.Required("name"): p.All(
+                                        str, p.Length(min=1, max=60)
+                                    ),
+                                    p.Optional("note"): p.Any(
+                                        p.All(str, p.Length(max=200)), None
+                                    ),
+                                }
+                            )
+                        ],
+                        p.Length(max=50),
+                    )
+                }
+            ),
+            _set_appliances,
         ),
     )
 }
