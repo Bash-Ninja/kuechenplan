@@ -67,7 +67,9 @@ class ShoppingList(KuechenplanEntity, TodoListEntity):
 
     def __init__(self, entry: ConfigEntry, store_id: str, name: str) -> None:
         """Initialize the list."""
-        super().__init__(entry, f"einkauf_{store_id}", f"Einkauf {name}")
+        # A store called "Einkauf" should not become "Einkauf Einkauf".
+        title = name if name.casefold().startswith("einkauf") else f"Einkauf {name}"
+        super().__init__(entry, f"einkauf_{store_id}", title)
         self._store_id = store_id
 
     @property

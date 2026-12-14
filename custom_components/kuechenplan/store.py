@@ -273,9 +273,38 @@ class KuechenplanStore:
             self.purchases = data.get("purchases", [])
             self.consumed_until = data.get("consumed_until")
             self._normalize_units()
+            self._adopt_removed_stores()
         self.async_refresh(notify=False)
         self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
         self._arm_timer()
+
+    def _adopt_removed_stores(self) -> None:
+        """Give what belonged to a removed or renamed store to the first store.
+
+        Store IDs come from their names, so renaming REWE to Einkauf is a new
+        store as far as the data goes; nothing on the lists may get lost by it.
+        """
+        known = self.settings.stores
+        first = next(iter(known))
+
+        def _store(store: str) -> str:
+            return store if store in known else first
+
+        for recipe in self.recipes.values():
+            for ingredient in recipe["ingredients"]:
+                ingredient["store"] = _store(ingredient["store"])
+        for item in self.manual:
+            item["store"] = _store(item["store"])
+        for amounts in (self.bought, self.hidden):
+            merged: dict[str, float] = {}
+            for base, value in amounts.items():
+                name, unit, store = base.rsplit("|", 2)
+                key = f"{name}|{unit}|{_store(store)}"
+                merged[key] = round(merged.get(key, 0) + value, 3)
+            amounts.clear()
+            amounts.update(merged)
+        for store in [store for store in self.store_sections if store not in known]:
+            self.store_sections.setdefault(first, self.store_sections.pop(store))
 
     def _normalize_units(self) -> None:
         """Bring units written before the singular forms existed in line."""

@@ -989,3 +989,35 @@ async def test_packs_count_own_entries_and_fresh_parts_stay_apart(mcp: Client) -
     assert "Hähnchenbrustfilet" not in by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])
     inventory = (await mcp.call("get_inventory"))["items"]
     assert [(item["name"], item["amount"]) for item in inventory] == [("Hähnchenbrustfilet", 350)]
+
+
+async def test_renaming_and_removing_stores_loses_nothing(
+    hass: HomeAssistant, mcp: Client
+) -> None:
+    """REWE and Lidl become one store called Einkauf, ticks and own entries stay."""
+    await mcp.call("apply_week_plan", days=[
+        {"date": MONDAY, "recipe": PAD_KRA_PAO},
+        {"date": THURSDAY, "recipe": LACHS,
+         "offers": [{"item": "Paprika", "store": "lidl", "label": "-25 %"}]},
+    ])
+    rewe = by_name((await mcp.call("get_shopping_list", store="rewe"))["items"])
+    await mcp.call("set_shopping_item_done", id=rewe["Hackfleisch"]["id"])
+    await mcp.call("add_shopping_items", items=[{"name": "Kaffee", "store": "lidl"}])
+
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_STORES: "Einkauf"}
+    )
+    await hass.async_block_till_done()
+
+    items = by_name(
+        (await mcp.call("get_shopping_list", include_done=True))["items"]
+    )
+    assert {item["store"] for item in items.values()} == {"einkauf"}
+    assert items["Hackfleisch"]["done"] is True
+    assert items["Kaffee"]["done"] is False
+    assert set(items) >= {"Paprika", "Eier", "Lachsfilet", "Thai-Basilikum"}
+    state = hass.states.get("todo.kuchenplan_einkauf")
+    assert state is not None and state.state == str(
+        sum(not item["done"] for item in items.values())
+    )

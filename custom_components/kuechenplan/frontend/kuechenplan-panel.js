@@ -1272,7 +1272,7 @@ class KuechenplanPanel extends HTMLElement {
       : `<p class="empty" style="flex:1">Nichts zu kaufen. Der Plan füllt diese Liste von selbst, und unten könnt ihr jederzeit etwas ergänzen.</p>`;
     return `<div class="page">
       <h1 class="display">Einkauf</h1>
-      <div class="tabs" role="group" aria-label="Laden">${tabs}</div>
+      ${stores.length > 1 ? `<div class="tabs" role="group" aria-label="Laden">${tabs}</div>` : ""}
       ${costs}
       ${
         this._data.adhoc.length
